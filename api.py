@@ -34,7 +34,8 @@ from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 
-from analytics import build_insights, calculate_kpis, grouped_performance, monthly_summary, prepare_data, safe_ratio
+from analytics import (build_insights, calculate_kpis, grouped_performance, monthly_summary, prepare_data,
+                       previous_period_kpis, safe_ratio)
 from retailmind.alerts import Alert, NotificationPreferences, SEVERITY_ORDER, detect_alerts, send_alert_digest, send_alert_email, send_test_email
 from retailmind.cleaning import DEFAULT_OPTIONS, analyse_cleaning, apply_cleaning
 from retailmind.exports import executive_pdf, markdown_report, workbook_bytes
@@ -48,6 +49,7 @@ from retailmind.ai.chat import answer_question
 from retailmind.ai.provider import get_provider
 from retailmind.ai.rag import MIN_RELEVANCE, RAGError, RAGStore
 from retailmind.config import get_ai_config, state_dir
+from retailmind.utils import parse_dates
 from retailmind.schema import infer_schema
 from src.analytics.enterprise import scenario_projection
 from src.business.goals import goal_progress
@@ -957,6 +959,8 @@ def rag_answer(payload: RAGQuestion, user: UserProfile = Depends(require_authent
         "sources": [source.to_dict() for source in answer.sources],
         "note": answer.note,
         "used_llm": answer.used_llm,
+        "partial": answer.partial,
+        "unsupported_terms": answer.unsupported_terms,
         "generation": get_ai_config().public_status(),
     }
 
@@ -1431,7 +1435,14 @@ def business_insights(
             "notes": ["Map the required retail columns to calculate business insights."],
             "row_count": int(len(source_frame)),
         }
-    insights = build_insights(frame, {"sales_change": None}, dimensions={"category", "product_name"})
+    # The preceding equal-length period must be read from the full dataset, not
+    # from the already date-filtered frame, otherwise the comparison always
+    # reports that the previous period has no sales.
+    comparison: dict[str, float | None] = {"sales_change": None}
+    unfiltered = canonical_frame(record)
+    if unfiltered is not None and date_from is not None and date_to is not None:
+        comparison = previous_period_kpis(unfiltered, date_from, date_to, None, None, None)
+    insights = build_insights(frame, comparison, dimensions={"category", "product_name"})
     return {
         "available": True,
         "insights": insights,
@@ -1482,15 +1493,38 @@ def humanize_scope(scope: str) -> tuple[str, str]:
     return (value.strip(), labels.get(dimension.strip(), dimension.replace("_", " ").title()))
 
 
+def _stamp_first_detections(dataset_state: dict[str, Any], alerts: list[Alert]) -> bool:
+    """Record when each alert was first seen so its detection time is stable.
+
+    ``detect_alerts`` rebuilds alerts from the dataset on every request, so
+    ``Alert.detected_at`` is a fresh timestamp each time. The first-seen value
+    is written into the existing per-user alert state file (the same file that
+    already holds status/notes) and is never overwritten afterwards, so a
+    refresh, a new login or a CSV export all report the same detection time.
+    """
+    changed = False
+    for alert in alerts:
+        entry = dataset_state.setdefault(alert.id, {})
+        if not entry.get("first_detected_at"):
+            entry["first_detected_at"] = alert.detected_at
+            changed = True
+    return changed
+
+
 def merged_alert_rows(user_id: int, dataset_id: str, alerts: list[Alert]) -> list[dict[str, Any]]:
-    state = load_alert_state(user_id)
-    stored = (state.get("datasets") or {}).get(dataset_id, {})
+    with ALERT_STATE_LOCK:
+        state = load_alert_state(user_id)
+        stored = state.setdefault("datasets", {}).setdefault(dataset_id, {})
+        if _stamp_first_detections(stored, alerts):
+            save_alert_state(user_id, state)
     rows: list[dict[str, Any]] = []
     for alert in alerts:
         entry = stored.get(alert.id, {})
         value, dimension = humanize_scope(alert.scope)
         row = asdict(alert)
         row.update({
+            # A persisted first-seen time wins over the regenerated one.
+            "detected_at": entry.get("first_detected_at") or alert.detected_at,
             "status": entry.get("status", alert.status),
             "acknowledged_at": entry.get("updated_at", alert.acknowledged_at),
             "status_note": entry.get("note", ""),
@@ -1736,17 +1770,33 @@ def export_alerts_csv(
             "current_value", "previous_value", "percentage_change",
             "status", "timestamp"
         ])
+        def cell(row: dict[str, Any], key: str) -> Any:
+            value = row.get(key)
+            return "" if value is None else value
+
+        def percentage_change(row: dict[str, Any]) -> Any:
+            value = row.get("pct_change")
+            if value is None:
+                return ""
+            try:
+                return round(float(value) * 100, 2)
+            except (TypeError, ValueError):
+                return ""
+
         for row in rows:
+            # The merged alert rows use the Alert field names (metric, scope,
+            # scope_label, pct_change, detected_at). Reading the old aliases
+            # here silently exported empty columns.
             writer.writerow([
-                row.get("title", ""),
-                row.get("severity_label", ""),
-                row.get("alert_type", ""),
-                row.get("affected_entity", ""),
-                row.get("current_value", ""),
-                row.get("previous_value", ""),
-                row.get("percentage_change", ""),
-                row.get("status", ""),
-                row.get("timestamp", ""),
+                cell(row, "title"),
+                cell(row, "severity_label"),
+                cell(row, "metric"),
+                cell(row, "scope_label") or cell(row, "scope"),
+                cell(row, "current_value"),
+                cell(row, "previous_value"),
+                percentage_change(row),
+                cell(row, "status"),
+                cell(row, "detected_at"),
             ])
         csv_content = output.getvalue()
 
@@ -1847,15 +1897,19 @@ def customer_segmentation(
         filtered = filtered[filtered["customer_id"].astype("string").str.contains(search, case=False, regex=False, na=False)]
     if cluster is not None and "cluster" in filtered.columns:
         filtered = filtered[filtered["cluster"] == cluster]
-    sort_columns = {
-        "monetary": ("monetary", False),
-        "recency": ("recency", True),
-        "frequency": ("frequency", False),
-        "customer": ("customer_id", True),
+    # ``segment_customers`` renames recency/monetary to recency_days and
+    # monetary_value; accepting both spellings keeps the sort from being
+    # silently skipped (which previously returned monetary order for every sort).
+    sort_columns: dict[str, tuple[tuple[str, ...], bool]] = {
+        "monetary": (("monetary_value", "monetary"), False),
+        "recency": (("recency_days", "recency"), True),
+        "frequency": (("frequency",), False),
+        "customer": (("customer_id",), True),
     }
-    sort_column, ascending = sort_columns[sort]
-    if sort_column in filtered.columns:
-        filtered = filtered.sort_values(sort_column, ascending=ascending)
+    candidate_columns, ascending = sort_columns[sort]
+    sort_column = next((column for column in candidate_columns if column in filtered.columns), None)
+    if sort_column:
+        filtered = filtered.sort_values(sort_column, ascending=ascending, kind="stable")
     customers = filtered.iloc[offset : offset + limit]
     tags: dict[str, int] = {}
     if result.available and "customer_tag" in result.rfm.columns:
@@ -2035,7 +2089,10 @@ def filter_export_frame(
     if not date_column or date_column not in record.frame.columns:
         raise HTTPException(status_code=422, detail="A date column is required to apply a report date range.")
 
-    dates = pd.to_datetime(record.frame[date_column], format="mixed", errors="coerce", utc=True)
+    # ``parse_dates`` understands Excel serial day numbers as well as text
+    # dates; a plain "mixed" parse would read serials as 1970 nanoseconds and
+    # silently exclude every row from a report range.
+    dates = pd.to_datetime(parse_dates(record.frame[date_column]), utc=True, errors="coerce")
     mask = dates.notna()
     if date_from:
         mask &= dates >= pd.Timestamp(date_from, tz="UTC")

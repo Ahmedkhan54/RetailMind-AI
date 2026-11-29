@@ -15,6 +15,12 @@ import pandas as pd
 from data_sources import normalise_name, profile_schema
 from retailmind.utils import to_numeric_loose
 
+# Excel serial day 2921 is 1908-01-01 and 100000 is well past 2100.  A numeric
+# date-named column inside this window is a serial date; calendar parts such as
+# ``Year`` (2024) and ``Month`` (1-12) stay outside it and remain measures.
+EXCEL_SERIAL_MIN = 2_921
+EXCEL_SERIAL_MAX = 100_000
+
 
 # Strong aliases are unambiguous.  Weak aliases ("amount", "total", "value")
 # only become revenue when the dataset has other commercial context.
@@ -282,10 +288,19 @@ def _looks_like_date(values: pd.Series, name: str) -> bool:
         return False
     if pd.api.types.is_datetime64_any_dtype(values):
         return True
-    if pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
-        # Numeric columns are measures; do not spend time parsing them as dates.
-        return False
     named = any(token in normalised for token in ("date", "time", "month", "year", "day", "period", "week", "quarter"))
+    if pd.api.types.is_bool_dtype(values):
+        return False
+    if pd.api.types.is_numeric_dtype(values):
+        # Numeric columns are usually measures.  Excel workbooks, however, store
+        # real dates as serial day numbers, so a date-named numeric column whose
+        # values all sit in the serial range is treated as a date column.  The
+        # lower bound deliberately excludes calendar parts (``Year`` 2024,
+        # ``Month`` 1-12) and small measures, which are not serial dates.
+        if not named:
+            return False
+        numeric = pd.to_numeric(non_null, errors="coerce")
+        return bool(numeric.between(EXCEL_SERIAL_MIN, EXCEL_SERIAL_MAX).mean() >= 0.9)
     sample = non_null.astype("string").head(200)
     parsed = pd.to_datetime(sample, format="mixed", errors="coerce")
     ratio = float(parsed.notna().mean())

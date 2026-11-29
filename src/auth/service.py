@@ -491,7 +491,12 @@ class AuthService:
             cursor.execute("SELECT id FROM users WHERE email = %s AND id <> %s", (normalise_email(email), user_id))
             if cursor.fetchone(): raise AuthenticationError("An account with that email already exists.")
             cursor.execute("UPDATE users SET full_name = %s, email = %s, phone = %s WHERE id = %s AND account_status = 'active'", (full_name.strip(), normalise_email(email), phone.strip() if phone and phone.strip() else None, user_id))
-            if not getattr(cursor, "rowcount", 1): raise AuthenticationError("Account is unavailable.")
+            # MySQL reports zero affected rows when an UPDATE writes identical
+            # values, so rowcount alone cannot tell "no such active account"
+            # apart from "nothing needed changing".  Confirm the account first.
+            if not getattr(cursor, "rowcount", 1):
+                cursor.execute("SELECT id FROM users WHERE id = %s AND account_status = 'active'", (user_id,))
+                if not cursor.fetchone(): raise AuthenticationError("Account is unavailable.")
             self._audit(cursor, user_id, "profile_updated"); connection.commit()
             return self.get_profile(user_id)
         except AuthenticationError:
@@ -789,7 +794,13 @@ class AuthService:
             cursor.execute("INSERT INTO saved_reports (user_id, report_name, report_type, filter_config) VALUES (%s, %s, %s, %s)", (user_id, report_name.strip(), report_type, filter_config))
             self._audit(cursor, user_id, "report_saved"); connection.commit()
         except Exception as error:
-            connection.rollback(); raise AuthenticationError("Report metadata could not be saved.") from error
+            connection.rollback()
+            # MySQL error 1062 is the uq_saved_reports_user_name unique key: the
+            # user already has a report with this name. Surface that instead of
+            # a misleading storage failure.
+            if getattr(error, "errno", None) == 1062 or (error.args and error.args[0] == 1062):
+                raise AuthenticationError("A saved report with this name already exists. Choose a different name.") from error
+            raise AuthenticationError("Report metadata could not be saved.") from error
         finally:
             cursor.close(); connection.close()
 

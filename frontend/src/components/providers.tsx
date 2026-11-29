@@ -3,6 +3,9 @@
 import { createContext, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import useSWR from "swr";
 import { AnimationPreferenceProvider } from "@/lib/animation-preference";
+import { parseSessionPayload, type SessionData } from "@/lib/session-payload";
+
+export type { SessionData };
 
 export type ActiveDataset = {
   id: string;
@@ -24,17 +27,6 @@ export type DatasetSummary = {
   size_bytes: number;
   created_at: string;
   validation_status: string;
-};
-
-export type SessionData = {
-  user: {
-    id: number;
-    email: string;
-    full_name: string;
-    phone: string | null;
-    account_status: string;
-  };
-  role: "owner_admin" | "user";
 };
 
 type ApiError = Error & { status?: number };
@@ -70,6 +62,12 @@ async function fetchJson<T>(url: string): Promise<T> {
 }
 
 export { fetchJson };
+
+export { parseSessionPayload } from "@/lib/session-payload";
+
+export async function fetchSession(url: string): Promise<SessionData> {
+  return parseSessionPayload(await fetchJson<unknown>(url));
+}
 
 type DatasetContextValue = {
   dataset: ActiveDataset | null;
@@ -129,7 +127,7 @@ function readPersistedDatasetId(storageKey: string | null): string | null {
 export function AppProviders({ children }: { children: ReactNode }) {
   const { data: session, error: sessionError, isLoading: sessionLoading, mutate: retrySession } = useSWR<SessionData>(
     "/api/retailmind/auth/session",
-    fetchJson,
+    fetchSession,
     {
       revalidateOnFocus: true,
       dedupingInterval: 60000,

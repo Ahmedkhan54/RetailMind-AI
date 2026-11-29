@@ -26,6 +26,85 @@ SESSION_LIFETIME_SECONDS = 8 * 60 * 60
 _POOL: MySQLConnectionPool | None = None
 _POOL_LOCK = Lock()
 
+# --- MySQL TLS trust --------------------------------------------------------
+# The CA certificate is deployment configuration, never source material: it is
+# git-ignored and supplied either through MYSQL_SSL_CA (a path inside the
+# container) or as a secret file mounted into the container. Render mounts
+# service secret files under /etc/secrets, which is why that directory is
+# searched by default. Paths are reported; certificate contents are never
+# printed, logged, returned in an error or committed.
+MYSQL_SSL_CA_MOUNT_DIR = Path("/etc/secrets")
+MYSQL_SSL_CA_ENV = "MYSQL_SSL_CA"
+MYSQL_SSL_CA_MOUNT_NAMES = ("tidb-ca.pem", "mysql-ca.pem")
+LOCAL_MYSQL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_CA_INSPECTION_BYTES = 64 * 1024
+_PEM_CERTIFICATE_MARKER = b"-----BEGIN CERTIFICATE-----"
+_PEM_PRIVATE_KEY_MARKER = b"PRIVATE KEY"
+
+
+def _describe_ca_problem(path: Path) -> str | None:
+    """Explain why ``path`` is unusable as a CA bundle, reading only a prefix.
+
+    The returned text names the problem, never file contents.
+    """
+    try:
+        if not path.exists():
+            return "path does not exist inside this container"
+        if not path.is_file():
+            return "path is not a regular file"
+        with path.open("rb") as handle:
+            sample = handle.read(_CA_INSPECTION_BYTES)
+    except OSError:
+        return "file is not readable by the service user"
+    if _PEM_CERTIFICATE_MARKER not in sample:
+        if _PEM_PRIVATE_KEY_MARKER in sample:
+            return "file holds a private key, not a CA certificate"
+        return "file is not a PEM CA certificate"
+    return None
+
+
+def resolve_mysql_ssl_ca(project_root: Path | None = None) -> str:
+    """Return the CA bundle used to verify the MySQL server certificate.
+
+    Resolution order: ``MYSQL_SSL_CA`` (an absolute path such as a mounted
+    secret file), then a secret file mounted at ``/etc/secrets/<name>``, then
+    the local development certificate at ``certs/tidb-ca.pem``.  TLS server
+    verification is always required for remote hosts; nothing here can disable
+    it, and no certificate material is read from an environment value.
+    """
+    configured = (os.getenv(MYSQL_SSL_CA_ENV) or "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        problem = _describe_ca_problem(path)
+        if problem:
+            raise AuthenticationError(
+                f"{MYSQL_SSL_CA_ENV} points to {path}, but that {problem}. Mount the "
+                "CA certificate into the API container and set "
+                f"{MYSQL_SSL_CA_ENV} to its path inside the container (for example "
+                "/etc/secrets/tidb-ca.pem). Never paste certificate or key contents "
+                "into environment variables."
+            )
+        return str(path)
+
+    root = Path(project_root) if project_root is not None else _PROJECT_ROOT
+    candidates: list[Path] = [
+        MYSQL_SSL_CA_MOUNT_DIR / name for name in MYSQL_SSL_CA_MOUNT_NAMES
+    ]
+    # Local development keeps the certificate outside version control.
+    candidates.append(root / "certs" / "tidb-ca.pem")
+    for candidate in candidates:
+        if _describe_ca_problem(candidate) is None:
+            return str(candidate)
+    mount_hint = "/etc/secrets/tidb-ca.pem"
+    raise AuthenticationError(
+        "MySQL SSL certificate is unavailable: this database host is remote, so a "
+        "verified TLS connection needs a CA certificate. Add the CA as a Render "
+        f"secret file and point {MYSQL_SSL_CA_ENV} at it inside the container "
+        f"(for example {mount_hint}), or place certs/tidb-ca.pem for local "
+        "development. Certificate contents are never accepted from the environment."
+    )
+
 
 def database_connection():
     """Check out a pooled MySQL connection for one short request.
@@ -55,17 +134,10 @@ def database_connection():
     }
 
     # TiDB Cloud requires TLS. Local MySQL development can remain non-TLS.
-    if host not in {"localhost", "127.0.0.1", "::1"}:
-        ssl_ca = os.getenv("MYSQL_SSL_CA")
-        if not ssl_ca:
-            project_root = Path(__file__).resolve().parents[2]
-            default_ca = project_root / "certs" / "tidb-ca.pem"
-            if default_ca.is_file():
-                ssl_ca = str(default_ca)
-        if not ssl_ca or not Path(ssl_ca).is_file():
-            raise AuthenticationError("MySQL SSL certificate is unavailable.")
+    # Server certificate verification is never downgraded for a remote host.
+    if host not in LOCAL_MYSQL_HOSTS:
         connection_options.update(
-            ssl_ca=ssl_ca,
+            ssl_ca=resolve_mysql_ssl_ca(),
             ssl_verify_cert=True,
             ssl_verify_identity=True,
         )

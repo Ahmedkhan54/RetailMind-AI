@@ -33,6 +33,20 @@ NO_ANSWER = "The requested information was not found in the uploaded documents."
 # than an honest no-answer, because it invites fabricated citations.
 MIN_RELEVANCE = 0.16
 CANDIDATE_POOL = 12
+# When several documents hold evidence, the best passage from each document is
+# promoted as long as it is reasonably close to the strongest match. Without
+# this, one long document fills every slot and evidence from other documents
+# never reaches the answer.
+DOCUMENT_COVERAGE_RATIO = 0.6
+# Passage budget for one answer. Four passages keep the prompt and the rendered
+# context small while still covering more than one document; the measured
+# relevance/latency/context trade-off is recorded in MASTER_AUDIT_CHECKLIST.md.
+# Override per deployment with RETAILMIND_RAG_TOP_K (clamped to 2-8).
+DEFAULT_TOP_K = 4
+RAG_TOP_K_ENV = "RETAILMIND_RAG_TOP_K"
+# A source excerpt must show the sentence the answer cites, so the excerpt is
+# built around the cited sentences rather than taken from the chunk head.
+EXCERPT_CHARS = 320
 
 _STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "of", "to", "in", "on", "for",
@@ -95,6 +109,10 @@ class RAGAnswer:
     used_llm: bool = False
     note: str = ""
     verified_retrieval: bool = True
+    # A partially supported question is answered only for its supported part;
+    # the unsupported attributes are named instead of being silently ignored.
+    partial: bool = False
+    unsupported_terms: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -123,6 +141,247 @@ def _lexical_score(query_terms: set[str], text: str) -> float:
     if not chunk_terms:
         return 0.0
     return len(query_terms & chunk_terms) / len(query_terms)
+
+
+def _select_with_document_coverage(
+    ranked: list[tuple[float, "Chunk"]],
+    limit: int,
+) -> list[tuple[float, "Chunk"]]:
+    """Select up to ``limit`` passages, guaranteeing cross-document coverage.
+
+    ``ranked`` is already sorted by score. A document's best passage is
+    promoted when it is within ``DOCUMENT_COVERAGE_RATIO`` of the strongest
+    match, so a long document cannot occupy every slot while a second document
+    holds relevant evidence. Remaining slots are filled by score.
+    """
+    if not ranked or limit < 1:
+        return []
+    if len({chunk.doc_name for _score, chunk in ranked}) < 2:
+        return ranked[:limit]
+    strongest = ranked[0][0]
+    covered: list[tuple[float, Chunk]] = []
+    seen_documents: set[str] = set()
+    for score, chunk in ranked:
+        if len(covered) >= limit:
+            break
+        if chunk.doc_name in seen_documents or score < strongest * DOCUMENT_COVERAGE_RATIO:
+            continue
+        covered.append((score, chunk))
+        seen_documents.add(chunk.doc_name)
+    if len(covered) < 2:
+        return ranked[:limit]
+    selected = list(covered)
+    for item in ranked:
+        if len(selected) >= limit:
+            break
+        if any(item[1] is existing[1] for existing in selected):
+            continue
+        selected.append(item)
+    selected.sort(key=lambda item: item[0], reverse=True)
+    return selected[:limit]
+
+
+# ---- partial-coverage analysis ------------------------------------------
+# A question can be partly supported: the documents may describe the general
+# policy but not the country, product condition or exception the question adds.
+# Answering such a question with text about a different case is a fabrication
+# by implication, so the unsupported part is named explicitly.
+#
+# Words that frame a request instead of describing its subject. Policy prose
+# rarely repeats them, so their absence is not evidence of a gap.
+_QUESTION_FRAMING_TERMS = frozenset({
+    "long", "many", "much", "often", "exactly", "usually", "typically",
+    "generally", "currently", "recently", "same", "different", "differ",
+    "differs", "difference", "other", "kind", "kinds", "type", "types",
+    "sort", "example", "examples", "detail", "details", "information",
+    "info", "explain", "describe", "list", "say", "says", "said", "stated",
+    "mentioned", "take", "takes", "taken", "happen", "happens", "work",
+    "works", "mean", "means", "allow", "allowed", "possible", "option",
+    "options", "requirement", "requirements", "required", "need", "needs",
+    "get", "gets", "make", "makes", "give", "gives", "want", "wants",
+})
+
+# Countries and regions. A question scoped to a market the documents never
+# mention cannot be answered with another market's terms.
+_COUNTRY_TERMS = frozenset(
+    """
+    afghanistan albania algeria angola argentina armenia australia austria
+    bahrain bangladesh belarus belgium bhutan bolivia bosnia botswana brazil
+    bulgaria cambodia cameroon canada chad chile china colombia congo croatia
+    cuba cyprus czechia denmark ecuador egypt estonia ethiopia fiji finland
+    france georgia germany ghana greece guatemala honduras hungary iceland
+    india indonesia iran iraq ireland israel italy jamaica japan jordan
+    kazakhstan kenya kuwait laos latvia lebanon libya lithuania luxembourg
+    madagascar malaysia maldives mali malta mexico moldova mongolia montenegro
+    morocco mozambique myanmar namibia nepal netherlands zealand nicaragua
+    niger nigeria norway oman pakistan panama paraguay peru philippines poland
+    portugal qatar romania russia rwanda senegal serbia singapore slovakia
+    slovenia somalia spain sudan sweden switzerland syria taiwan tanzania
+    thailand tunisia turkey turkmenistan uganda ukraine uruguay uzbekistan
+    venezuela vietnam yemen zambia zimbabwe usa uk uae europe
+    """.split()
+)
+
+# Scope, condition, segment and exception qualifiers. This is a documented
+# heuristic, not a complete ontology: it lists the qualifiers that change the
+# answer of a retail policy question. Unlisted words are still reported as
+# unsupported, but only these force a refusal instead of a partial answer.
+_SCOPE_QUALIFIER_TERMS = frozenset({
+    # geography and sales channel
+    "international", "overseas", "abroad", "foreign", "domestic", "worldwide",
+    "global", "cross-border", "imported", "exported", "online", "offline",
+    "instore", "web", "website", "app", "mobile", "phone", "email", "postal",
+    # condition of the goods
+    "damaged", "defective", "faulty", "broken", "used", "unused", "opened",
+    "unopened", "sealed", "expired", "expiring", "missing", "incomplete",
+    "customised", "customized", "personalised", "personalized",
+    # commercial exceptions
+    "sale", "clearance", "discounted", "promotional", "promo", "free",
+    "gift", "subscription", "digital", "download", "downloadable", "licence",
+    "license", "bulk", "wholesale", "corporate", "enterprise", "reseller",
+    # customer segments
+    "employee", "employees", "staff", "student", "students", "senior",
+    "seniors", "member", "members", "vip", "premium", "loyalty",
+    # timing exceptions
+    "weekend", "holiday", "holidays", "sunday", "saturday", "night", "express",
+}) | _COUNTRY_TERMS
+
+
+def _stem(token: str) -> str:
+    """Very small plural fold so ``orders``/``order`` compare equal."""
+    return token[:-1] if len(token) > 3 and token.endswith("s") else token
+
+
+def _term_is_covered(token: str, evidence: set[str]) -> bool:
+    """True when the evidence uses this word (allowing plural/inflection)."""
+    if not evidence:
+        return False
+    stem = _stem(token)
+    for term in evidence:
+        other = _stem(term)
+        if other == stem:
+            return True
+        if len(stem) >= 5 and (other.startswith(stem) or stem.startswith(other)):
+            return True
+    return False
+
+
+def _query_coverage(query: str, chunks: Iterable[Chunk]) -> tuple[list[str], list[str]]:
+    """Split the question's content words into (supported, unsupported).
+
+    Both lists keep the order of first appearance in the question so a
+    disclosure reads naturally. Framing words are excluded; every other
+    unmatched word is reported, because an unanswered part of a question must
+    be visible.
+    """
+    evidence: set[str] = set()
+    for chunk in chunks:
+        evidence |= _terms(chunk.text)
+    supported: list[str] = []
+    unsupported: list[str] = []
+    seen: set[str] = set()
+    for token in re.findall(r"[a-z0-9][a-z0-9.%-]*", query.lower()):
+        if token in _STOPWORDS or token in _QUESTION_FRAMING_TERMS:
+            continue
+        stem = _stem(token)
+        if stem in seen:
+            continue
+        seen.add(stem)
+        if _term_is_covered(token, evidence):
+            supported.append(token)
+        else:
+            unsupported.append(token)
+    return supported, unsupported
+
+
+def _unsupported_query_terms(query: str, chunks: Iterable[Chunk]) -> list[str]:
+    return _query_coverage(query, chunks)[1]
+
+
+def _blocking_terms(terms: Iterable[str]) -> list[str]:
+    """Unsupported terms that change the scope, eligibility or exception asked about."""
+    return [
+        term for term in terms
+        if term in _SCOPE_QUALIFIER_TERMS or _stem(term) in _SCOPE_QUALIFIER_TERMS
+    ]
+
+
+def _limitation(terms: Iterable[str]) -> str:
+    listed = ", ".join(f'"{term}"' for term in terms)
+    return f"The uploaded documents do not cover: {listed}."
+
+
+def _excerpt_for(text: str, needles: Iterable[str], limit: int = EXCERPT_CHARS) -> str:
+    """Excerpt that contains the cited sentences, not just the chunk head.
+
+    ``needles`` are the sentences the answer cites from this chunk. Each one is
+    centred inside its own window; windows are merged when they overlap so a
+    citation is never shown next to text the user cannot see.
+    """
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    windows: list[tuple[int, int]] = []
+    for needle in needles:
+        needle = (needle or "").strip()
+        if len(needle) < 20 or needle not in text:
+            continue
+        start = text.index(needle)
+        end = start + len(needle)
+        if end - start >= limit:
+            windows.append((start, start + limit))
+            continue
+        window_start = max(0, start - (limit - (end - start)) // 3)
+        window_end = min(len(text), window_start + limit)
+        windows.append((max(0, window_end - limit), window_end))
+    if not windows:
+        return text[:limit].rstrip() + "…"
+    windows.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in windows:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    parts: list[str] = []
+    for start, end in merged[:4]:
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(text) else ""
+        parts.append(f"{prefix}{text[start:end].strip()}{suffix}")
+    return " ".join(parts)
+
+
+def _sources_with_excerpts(
+    matches: Iterable[tuple[float, Chunk]],
+    sentences: Iterable[tuple[int, str]],
+) -> list[RAGSource]:
+    """Build source rows whose excerpt actually contains the cited sentences."""
+    cited: dict[int, list[str]] = {}
+    for position, sentence in sentences:
+        cited.setdefault(position, []).append(sentence)
+    sources: list[RAGSource] = []
+    for position, (score, chunk) in enumerate(matches, start=1):
+        sources.append(
+            RAGSource(
+                doc_name=chunk.doc_name,
+                chunk_index=chunk.chunk_index,
+                score=score,
+                excerpt=_excerpt_for(chunk.text, cited.get(position, [])),
+                page=chunk.page,
+                chunk_id=chunk.chunk_id,
+                doc_id=chunk.doc_id,
+                heading=chunk.heading,
+            )
+        )
+    return sources
+
+
+def _default_top_k() -> int:
+    try:
+        value = int(os.getenv(RAG_TOP_K_ENV, str(DEFAULT_TOP_K)))
+    except ValueError:
+        return DEFAULT_TOP_K
+    return max(2, min(value, 8))
 
 
 class RAGStore:
@@ -218,7 +477,22 @@ class RAGStore:
         return None
 
     # ---- retrieval ----------------------------------------------------
-    def search(self, query: str, top_k: int = 4, *, min_score: float = MIN_RELEVANCE) -> list[tuple[float, Chunk]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 4,
+        *,
+        min_score: float = MIN_RELEVANCE,
+        relaxed: bool = False,
+    ) -> list[tuple[float, Chunk]]:
+        """Rank passages for a query.
+
+        ``relaxed`` skips the single-generic-word demotion. It is used only to
+        explain partial coverage: a question that adds a qualifier dilutes the
+        lexical score, so the strict pass may reject the passage that still
+        answers part of the question. A relaxed match alone never becomes an
+        answer unless at least one question term is supported by it.
+        """
         if not self.chunks or not query.strip():
             return []
         query_terms = _terms(query)
@@ -226,7 +500,9 @@ class RAGStore:
         scored: list[tuple[float, Chunk]] = []
         for chunk in self.chunks:
             similarity = max(0.0, cosine(vector, chunk.embedding))
-            lexical = _lexical_score(query_terms, chunk.text)
+            chunk_terms = _terms(chunk.text)
+            matched_terms = query_terms & chunk_terms
+            lexical = len(matched_terms) / len(query_terms) if query_terms and chunk_terms else 0.0
             score = 0.55 * lexical + 0.45 * similarity
             # Exact phrase / figure matches are strong evidence.
             normalised_query = re.sub(r"\s+", " ", query.strip().lower())
@@ -235,9 +511,11 @@ class RAGStore:
                 score += 0.12
             if chunk.heading and _terms(chunk.heading) & query_terms:
                 score += 0.04
-            # Reject weak evidence: a passage that shares only a generic word
-            # (for example "annual" in a title) must not become a citation.
-            if lexical < 0.5 and not exact_phrase and similarity < 0.45:
+            # Reject weak evidence: a passage sharing a single generic word
+            # (for example "annual" in a title) must not become a citation. A
+            # passage that matches two or more query terms is topical even when
+            # those terms are common in the corpus, so it keeps its score.
+            if not relaxed and len(matched_terms) <= 1 and not exact_phrase and similarity < 0.45:
                 score *= 0.35
             scored.append((min(score, 1.0), chunk))
         scored.sort(key=lambda item: item[0], reverse=True)
@@ -250,7 +528,8 @@ class RAGStore:
             ),
             reverse=True,
         )
-        return [(score, chunk) for score, chunk in candidates[: max(1, top_k)] if score >= min_score]
+        ranked = [(score, chunk) for score, chunk in candidates if score >= min_score]
+        return _select_with_document_coverage(ranked, max(1, top_k))
 
     def diagnose(self, query: str, top_k: int = 5) -> dict[str, Any]:
         """Return retrieval scores for debugging, without exposing full content."""
@@ -279,9 +558,10 @@ class RAGStore:
         self,
         query: str,
         provider: AIProvider | None = None,
-        top_k: int = 4,
+        top_k: int | None = None,
         history: list[dict[str, str]] | None = None,
     ) -> RAGAnswer:
+        top_k = _default_top_k() if top_k is None else top_k
         if not self.chunks:
             return RAGAnswer(
                 "No relevant content was found in the uploaded documents. Add a document or rephrase the question.",
@@ -289,25 +569,43 @@ class RAGStore:
             )
         matches = self.search(query, top_k=top_k)
         if not matches:
+            # The strict pass found nothing. A question that adds an unsupported
+            # qualifier scores lower than the same question without it, so probe
+            # once more before refusing: a partially supported question must say
+            # which part is missing instead of pretending nothing was found.
+            relaxed = self.search(query, top_k=top_k, relaxed=True)
+            supported, _relaxed_unsupported = _query_coverage(
+                query, [chunk for _score, chunk in relaxed]
+            )
+            if not (supported and _relaxed_unsupported):
+                return RAGAnswer(
+                    f"The uploaded documents do not contain information about that question. {NO_ANSWER}",
+                    sources=[],
+                    note="No retrieved passage met the relevance threshold; nothing was invented.",
+                )
+            matches = relaxed
+
+        # Name the parts of the question the evidence never mentions before
+        # answering anything, so a narrower question cannot be answered with
+        # text about a different case.
+        unsupported = _unsupported_query_terms(query, [chunk for _score, chunk in matches])
+        blocking = _blocking_terms(unsupported)
+        if blocking:
+            # Listing every uncovered word keeps the message consistent with
+            # ``unsupported_terms``; none of them is answered here.
             return RAGAnswer(
-                f"The uploaded documents do not contain information about that question. {NO_ANSWER}",
+                f"{_limitation(unsupported)} {NO_ANSWER}",
                 sources=[],
-                note="No retrieved passage met the relevance threshold; nothing was invented.",
+                note=(
+                    "The question asks about a scope, condition or exception the uploaded "
+                    "documents do not cover, so no passage was offered as the answer."
+                ),
+                partial=True,
+                unsupported_terms=unsupported,
             )
 
-        sources = [
-            RAGSource(
-                doc_name=chunk.doc_name,
-                chunk_index=chunk.chunk_index,
-                score=score,
-                excerpt=chunk.text[:320],
-                page=chunk.page,
-                chunk_id=chunk.chunk_id,
-                doc_id=chunk.doc_id,
-                heading=chunk.heading,
-            )
-            for score, chunk in matches
-        ]
+        sentences = _rank_sentences_with_sources(query, matches)
+        sources = _sources_with_excerpts(matches, sentences)
         context_blocks = []
         for index, (_score, chunk) in enumerate(matches, start=1):
             location = f", page {chunk.page}" if chunk.page else ""
@@ -325,7 +623,9 @@ class RAGStore:
                         "You are a document question-answering assistant. Answer using ONLY the "
                         "supplied context. Cite supporting sources as [1], [2] etc. after each claim. "
                         f'If the context does not contain the answer, reply exactly: "{NO_ANSWER}" '
-                        "Do not use outside knowledge. Never invent names, figures, dates, policies or sources."
+                        "Do not use outside knowledge. Never invent names, figures, dates, policies or sources. "
+                        "If the question asks about a condition, country or exception the context does not "
+                        "mention, say so explicitly instead of answering for a different case."
                     ),
                 }
             ]
@@ -340,25 +640,57 @@ class RAGStore:
                 note = "Generated from retrieved document context."
                 if NO_ANSWER.lower() in text.lower() or "not found in the uploaded documents" in text.lower():
                     note = "The model reported that the uploaded documents do not contain the answer."
-                return RAGAnswer(text, sources=sources, used_llm=True, note=note)
+                if unsupported:
+                    text = f"{_limitation(unsupported)} {text}"
+                    note = (
+                        "Partial answer: the retrieved evidence does not mention "
+                        f"{', '.join(unsupported)}, so only the supported part is answered."
+                    )
+                return RAGAnswer(
+                    text,
+                    sources=sources,
+                    used_llm=True,
+                    note=note,
+                    partial=bool(unsupported),
+                    unsupported_terms=unsupported,
+                )
             except Exception:
                 # Fall through to the honest extractive answer; never fabricate.
                 pass
 
-        # Extractive fallback: real retrieval, no fabrication.
-        sentences = _rank_sentences(query, [chunk.text for _score, chunk in matches])
+        # Extractive fallback: real retrieval, no fabrication. Every sentence
+        # keeps the citation number of the passage it came from.
         if not sentences:
+            text = f"The retrieved passages do not contain a direct answer. {NO_ANSWER}"
+            note = "Extractive retrieval only; no LLM configured."
+            if unsupported:
+                text = f"{_limitation(unsupported)} {text}"
+                note = "Partial coverage: the evidence does not address the whole question."
             return RAGAnswer(
-                f"The retrieved passages do not contain a direct answer. {NO_ANSWER}",
+                text,
                 sources=sources,
-                note="Extractive retrieval only; no LLM configured.",
+                note=note,
+                partial=bool(unsupported),
+                unsupported_terms=unsupported,
             )
-        answer = " ".join(sentences)
+        answer = " ".join(f"{sentence} [{position}]" for position, sentence in sentences)
+        note = "Extractive answer from retrieved document text (no LLM configured)."
+        if unsupported:
+            answer = (
+                f"{_limitation(unsupported)} Only the supported part of the question is "
+                f"answered below. {answer}"
+            )
+            note = (
+                "Partial answer: the uploaded documents do not mention "
+                f"{', '.join(unsupported)}; every supported claim keeps its citation."
+            )
         return RAGAnswer(
             answer,
             sources=sources,
             used_llm=False,
-            note="Extractive answer from retrieved document text (no LLM configured).",
+            note=note,
+            partial=bool(unsupported),
+            unsupported_terms=unsupported,
         )
 
     # ---- serialization ------------------------------------------------
@@ -598,12 +930,23 @@ def chunk_text(text: str, size: int = 900, overlap: int = 120) -> list[str]:
 
 
 def _rank_sentences(query: str, chunks: Iterable[str], limit: int = 3) -> list[str]:
+    """Backwards-compatible sentence ranking without citation numbers."""
+    matches = [(0.0, Chunk(doc_name="", chunk_index=0, text=text)) for text in chunks]
+    return [sentence for _position, sentence in _rank_sentences_with_sources(query, matches, limit=limit)]
+
+
+def _rank_sentences_with_sources(
+    query: str,
+    matches: Iterable[tuple[float, Chunk]],
+    limit: int = 3,
+) -> list[tuple[int, str]]:
+    """Rank real sentences and keep the citation number of their source chunk."""
     query_tokens = _terms(query)
-    scored: list[tuple[float, str]] = []
-    for chunk in chunks:
+    scored: list[tuple[float, int, str]] = []
+    for position, (_score, chunk) in enumerate(matches, start=1):
         # Split on lines and real sentence boundaries.  Do not split after
         # abbreviations such as "Rs." before a number.
-        for sentence in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z][a-z])", chunk):
+        for sentence in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z][a-z])", chunk.text):
             sentence = sentence.strip()
             if len(sentence) < 20:
                 continue
@@ -612,12 +955,15 @@ def _rank_sentences(query: str, chunks: Iterable[str], limit: int = 3) -> list[s
             if not overlap:
                 continue
             score = overlap / max(len(query_tokens), 1) + (0.2 if query.lower() in sentence.lower() else 0)
-            scored.append((score, sentence))
+            scored.append((score, position, sentence))
     scored.sort(key=lambda item: item[0], reverse=True)
-    selected: list[str] = []
-    for _score, sentence in scored:
-        if sentence not in selected:
-            selected.append(sentence)
+    selected: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for _score, position, sentence in scored:
+        if sentence in seen:
+            continue
+        seen.add(sentence)
+        selected.append((position, sentence))
         if len(selected) >= limit:
             break
     return selected

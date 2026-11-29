@@ -157,10 +157,7 @@ export function MeetingReminderWidget({ className }: { className?: string }) {
   const [meetingSeconds, setMeetingSeconds] = useState(0);
 
   useEffect(() => {
-    if (!inMeeting) {
-      setMeetingSeconds(0);
-      return;
-    }
+    if (!inMeeting) return;
     const interval = setInterval(() => {
       setMeetingSeconds((prev) => prev + 1);
     }, 1000);
@@ -207,7 +204,10 @@ export function MeetingReminderWidget({ className }: { className?: string }) {
         ) : (
           <button
             type="button"
-            onClick={() => setInMeeting(false)}
+            onClick={() => {
+              setInMeeting(false);
+              setMeetingSeconds(0);
+            }}
             className="w-full py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs flex items-center justify-center gap-2 active:scale-95 transition-all shadow-sm"
           >
             <span className="w-2 h-2 rounded-full bg-white animate-ping" />

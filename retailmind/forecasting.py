@@ -24,12 +24,18 @@ import numpy as np
 import pandas as pd
 
 from retailmind.schema import DatasetSchema
+from retailmind.utils import parse_dates
 
 
 FREQUENCIES = {
     "Daily": "D",
     "Weekly": "W-MON",
     "Monthly": "MS",
+}
+FREQUENCY_LABELS = {
+    "D": "daily",
+    "W-MON": "weekly",
+    "MS": "monthly",
 }
 METHODS = ("Auto (backtest)", "Moving average", "Exponential smoothing", "Linear trend", "ARIMA / SARIMA")
 
@@ -99,7 +105,7 @@ def prepare_series(
         return pd.DataFrame(), ["Forecasting needs a date column. Map one in the column-mapping review."]
     working = pd.DataFrame(
         {
-            "ds": pd.to_datetime(frame[date], format="mixed", errors="coerce"),
+            "ds": parse_dates(frame[date]),
             "y": pd.to_numeric(frame[metric], errors="coerce"),
         }
     )
@@ -264,7 +270,7 @@ def forecast_series(
             method=method,
             history=series.rename(columns={"ds": "date", "y": "actual"}),
             notes=[
-                f"Only {len(series)} {frequency.lower()} observations are available; at least {minimum} are "
+                f"Only {len(series)} {FREQUENCY_LABELS.get(frequency, 'period')} observations are available; at least {minimum} are "
                 "required for a defensible forecast. Upload a longer history or use a coarser frequency."
             ],
         )

@@ -2,6 +2,7 @@
 
 import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { AnalyticsDateFilter } from "@/components/analytics-date-filter";
+import { TasksKanbanPage } from "@/components/tasks-kanban";
 import { useChartAnimation, useAnimationPreference } from "@/lib/animation-preference";
 import { AnimatedNumber } from "@/components/ui/animated-number";
 import { formatCompactCurrency, formatCurrency, formatCurrencyPrecise, formatDate, formatNumber, formatPercent } from "@/lib/format";
@@ -53,6 +54,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
+import { HelpCenterPage } from "@/components/help-center";
 import type { NavigationItem } from "@/lib/navigation";
 
 function FeatureLoading() {
@@ -586,6 +588,7 @@ type AlertPreferences = { enabled: boolean; configured: boolean; smtp_ready: boo
 type IntelligenceResult = {
   available: boolean;
   insights?: string[];
+  row_count?: number;
   alerts?: {
     id?: string; title: string; description: string; severity: string; suggestion: string; metric: string;
     status?: "new" | "acknowledged" | "dismissed" | "resolved"; current_value?: number | null; previous_value?: number | null;
@@ -643,6 +646,15 @@ function downloadFromUrl(url: string) {
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
+}
+
+function apiErrorMessage(payload: unknown, fallback: string): string {
+  const detail = (payload as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail) && typeof (detail[0] as { msg?: unknown } | null)?.msg === "string") {
+    return (detail[0] as { msg: string }).msg;
+  }
+  return fallback;
 }
 
 function downloadRowsAsCsv(filename: string, rows: Record<string, unknown>[]) {
@@ -1094,7 +1106,7 @@ function AssistantWorkspace({ item }: { item: NavigationItem }) {
 
 type RAGDocument = { name: string; characters: number; chunks: number; pages?: number | null; embedding?: string; doc_id?: string; status?: string };
 type RAGSource = { doc_name: string; chunk_index: number; score: number; excerpt: string; page?: number | null; chunk_id?: string; citation?: string };
-type RAGResponse = { text: string; verified_retrieval: boolean; sources: RAGSource[]; note: string; used_llm: boolean; generation?: { available: boolean; provider: string; model: string | null; message: string } };
+type RAGResponse = { text: string; verified_retrieval: boolean; sources: RAGSource[]; note: string; used_llm: boolean; partial?: boolean; unsupported_terms?: string[]; generation?: { available: boolean; provider: string; model: string | null; message: string } };
 type RAGTurn = { question: string; answer: RAGResponse };
 
 function RagAssistantPage({ item }: { item: NavigationItem }) {
@@ -1209,7 +1221,7 @@ function RagAssistantPage({ item }: { item: NavigationItem }) {
             {notice ? <p className="upload-message" role="status">{notice}</p> : null}
             {isLoading ? <div className="loading-panel" aria-label="Loading document index" /> : null}
             {asking ? <div className="rag-answer" role="status" aria-live="polite"><p>Searching the indexed documents and preparing a grounded answer…</p></div> : null}
-            {answer ? <div className="rag-answer" role="status"><div className="rag-answer-heading"><strong>Answer</strong><Badge variant="secondary">{answer.sources.length ? "Source-backed" : "No supporting evidence"}</Badge><Badge variant="outline">{answer.used_llm ? "LLM grounded in sources" : "Extractive · no LLM configured"}</Badge></div><StructuredAnswer text={answer.text} /><small>{answer.note}</small>{answer.generation ? <small>{answer.generation.message}</small> : null}{answer.sources.length ? <div className="rag-sources"><h3>Sources</h3>{answer.sources.map((source) => <article key={source.chunk_id ?? `${source.doc_name}-${source.chunk_index}`}><strong>{source.doc_name}{source.page ? ` · page ${source.page}` : ""} · chunk {source.chunk_index + 1}</strong><span>Relevance {source.score.toFixed(2)}</span><p>{source.excerpt}</p></article>)}</div> : null}</div> : null}
+            {answer ? <div className="rag-answer" role="status"><div className="rag-answer-heading"><strong>Answer</strong><Badge variant="secondary">{answer.sources.length ? "Source-backed" : "No supporting evidence"}</Badge><Badge variant="outline">{answer.used_llm ? "LLM grounded in sources" : "Extractive · no LLM configured"}</Badge>{answer.partial ? <Badge variant="outline">Limited coverage</Badge> : null}</div><StructuredAnswer text={answer.text} /><small>{answer.note}</small>{answer.generation ? <small>{answer.generation.message}</small> : null}{answer.sources.length ? <div className="rag-sources"><h3>Sources</h3>{answer.sources.map((source) => <article key={source.chunk_id ?? `${source.doc_name}-${source.chunk_index}`}><strong>{source.doc_name}{source.page ? ` · page ${source.page}` : ""} · chunk {source.chunk_index + 1}</strong><span>Relevance {source.score.toFixed(2)}</span><p>{source.excerpt}</p></article>)}</div> : null}</div> : null}
             {turns.length > 1 ? <div className="rag-conversation" aria-label="Conversation history"><h3 className="rag-conversation-title">Conversation</h3>{turns.slice(0, -1).map((turn, index) => <div className="rag-turn" key={index}><strong>You asked</strong><p>{turn.question}</p><strong>Answer</strong><p>{turn.answer.text.slice(0, 600)}{turn.answer.text.length > 600 ? "…" : ""}</p></div>)}</div> : null}
           </CardContent>
         </Card>
@@ -1243,6 +1255,8 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
   const [tagFilter, setTagFilter] = useState("all");
   const [clusterFilter, setClusterFilter] = useState("all");
   const [tagSort, setTagSort] = useState<"monetary" | "recency" | "frequency" | "customer">("monetary");
+  const [insightDateFrom, setInsightDateFrom] = useState("");
+  const [insightDateTo, setInsightDateTo] = useState("");
   const customerOffset = customerPage.datasetId === dataset?.id ? customerPage.offset : 0;
   function setCustomerOffset(nextOffset: number | ((currentOffset: number) => number)) {
     const currentOffset = customerPage.datasetId === dataset?.id ? customerPage.offset : 0;
@@ -1263,10 +1277,14 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
     segmentationParams.set("clusters", String(clusterChoice));
   }
   const segmentationQuery = isSegmentation && segmentationParams.toString() ? `?${segmentationParams.toString()}` : "";
+  const insightParams = new URLSearchParams();
+  if (insightDateFrom) insightParams.set("date_from", insightDateFrom);
+  if (insightDateTo) insightParams.set("date_to", insightDateTo);
+  const insightQuery = insightParams.toString();
   const endpoint = !dataset || item.href === "/assistant" || isRag ? null
     : isSegmentation ? `/api/retailmind/segmentation/${encodeURIComponent(dataset.id)}${segmentationQuery}`
       : item.href === "/smart-alerts" ? `/api/retailmind/ai/alerts/${encodeURIComponent(dataset.id)}`
-        : `/api/retailmind/ai/insights/${encodeURIComponent(dataset.id)}`;
+        : `/api/retailmind/ai/insights/${encodeURIComponent(dataset.id)}${insightQuery ? `?${insightQuery}` : ""}`;
   const { data, error, isLoading, mutate } = useSWR<IntelligenceResult>(endpoint, fetchJson);
   const [alertSeverity, setAlertSeverity] = useState("all");
   const [alertStatus, setAlertStatus] = useState("all");
@@ -1370,6 +1388,23 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
   return (
     <div className="page-stack">
       <PageHeading item={item} />
+      {item.href === "/business-insights" ? (
+        <div className="filter-row">
+          <span className="filter-note">
+            {data?.row_count != null
+              ? `${data.row_count.toLocaleString("en-IN")} rows in the selected period`
+              : "Insights are recalculated for the selected period"}
+          </span>
+          <AnalyticsDateFilter
+            dateFrom={insightDateFrom}
+            dateTo={insightDateTo}
+            disabled={!dataset}
+            onDateFromChange={setInsightDateFrom}
+            onDateToChange={setInsightDateTo}
+            onClear={() => { setInsightDateFrom(""); setInsightDateTo(""); }}
+          />
+        </div>
+      ) : null}
       {isSegmentation && !isCustomerTagging ? (
         <div className="segmentation-toolbar" aria-label="Segmentation configuration">
           <label className="compact-field">
@@ -1462,7 +1497,7 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
       {data?.insights?.length ? <section className="insight-card-grid" aria-label="Business insights">{data.insights.map((insight, index) => <article className="insight-tile" key={insight}><span className="insight-tile-index">{String(index + 1).padStart(2, "0")}</span><div><h3>{/risk|declin|below-median|drop|loss|negative|underperform/i.test(insight) ? "Risk" : /\bopportunit|\bincrease|\bgrow|\bbest\b|\btop\b/i.test(insight) ? "Opportunity" : "Observation"}</h3><p>{insight}</p></div></article>)}</section> : null}
       {item.href === "/smart-alerts" && filteredAlerts.length ? <div className="info-grid alert-card-grid">{filteredAlerts.map((alert, index) => <Card className="panel-card" id={alert.id ? `alert-${alert.id}` : undefined} key={alert.id ?? `${alert.metric}-${index}`}><CardHeader><div className="alert-card-heading"><CardTitle className="panel-title">{alert.title}</CardTitle><div className="alert-badges"><Badge variant={alert.severity === "critical" ? "destructive" : "outline"}>{alert.severity_label ?? alert.severity}</Badge><Badge variant="secondary">{alert.status ?? "new"}</Badge></div></div><p className="panel-subtitle">{alert.description}</p></CardHeader><CardContent><p className="empty-copy">{alert.suggestion}</p><div className="alert-evidence"><span>{alert.scope_label ?? alert.scope ?? "Overall"}{alert.scope_dimension ? ` · ${alert.scope_dimension}` : ""}</span><span>{alert.comparison_period || "Comparison period unavailable"}</span></div>{alert.current_value != null || alert.previous_value != null ? <p className="alert-values">Current {alert.current_value?.toLocaleString("en-IN") ?? "—"} · Previous {alert.previous_value?.toLocaleString("en-IN") ?? "—"}{alert.pct_change != null ? ` · ${(alert.pct_change * 100).toFixed(1)}%` : ""}</p> : null}{alert.acknowledged_at ? <p className="alert-values">Updated {new Date(alert.acknowledged_at).toLocaleString()}</p> : null}<div className="alert-actions"><Button type="button" size="sm" variant="outline" disabled={alertActionPending === alert.id || alert.status === "acknowledged"} onClick={() => alert.id && updateAlert(alert.id, "acknowledge")}>{alertActionPending === alert.id ? "Saving…" : "Acknowledge"}</Button><Button type="button" size="sm" variant="outline" disabled={alertActionPending === alert.id || alert.status === "resolved"} onClick={() => alert.id && updateAlert(alert.id, "resolve")}>Resolve</Button><Button type="button" size="sm" variant="ghost" disabled={alertActionPending === alert.id || alert.status === "dismissed"} onClick={() => alert.id && updateAlert(alert.id, "dismiss")}>Dismiss</Button>{alert.status !== "new" ? <Button type="button" size="sm" variant="ghost" disabled={alertActionPending === alert.id} onClick={() => alert.id && updateAlert(alert.id, "reopen")}>Reopen</Button> : null}</div></CardContent></Card>)}</div> : null}
       {item.href === "/smart-alerts" && data?.alerts?.length && !filteredAlerts.length ? <div className="alert-empty-filter"><p>No alerts match the selected filters.</p><Button type="button" variant="outline" size="sm" onClick={() => { setAlertSeverity("all"); setAlertStatus("all"); }}>Clear filters</Button></div> : null}
-      {data?.available && isSegmentation && list.length ? (
+      {data?.available && isSegmentation ? (
         <Card className="panel-card">
           <CardHeader className="panel-header">
             <div>
@@ -1517,7 +1552,7 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
           </CardContent>
         </Card>
       ) : null}
-      {data && !data.insights?.length && !data.alerts?.length && !list.length && data.available ? <EmptyState icon={Sparkles} title="No signals found" description="The analytics engine found no matching insights, alerts, or customer groups." /> : null}
+      {data && !data.insights?.length && !data.alerts?.length && !list.length && data.available && !isSegmentation ? <EmptyState icon={Sparkles} title="No signals found" description="The analytics engine found no matching insights, alerts, or customer groups." /> : null}
     </div>
   );
 }
@@ -1553,7 +1588,7 @@ function ForecastPage({ item }: { item: NavigationItem }) {
         body: JSON.stringify({ dataset_id: dataset.id, metric_role: metricRole, frequency, periods, method: "Auto (backtest)" }),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The forecasting engine could not run.");
+      if (!response.ok) throw new Error(apiErrorMessage(payload, "The forecasting engine could not run."));
       setResult(payload as ForecastResponse);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The forecasting engine could not run.");
@@ -1838,7 +1873,7 @@ function ReportsPage({ item }: { item: NavigationItem }) {
         body: JSON.stringify({ report_name: reportName.trim(), report_type: reportType, filters: { dataset_id: dataset.id, export_format: format, ...(dateFrom ? { date_from: dateFrom } : {}), ...(dateTo ? { date_to: dateTo } : {}) } }),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Report metadata could not be saved.");
+      if (!response.ok) throw new Error(apiErrorMessage(payload, "Report metadata could not be saved."));
       setReportName("");
       setMessage("Report configuration saved to your account.");
       setMessageError(false);
@@ -1855,7 +1890,7 @@ function ReportsPage({ item }: { item: NavigationItem }) {
     try {
       const response = await fetch(`/api/retailmind/reports/${report.id}`, { method: "DELETE" });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The report could not be deleted.");
+      if (!response.ok) throw new Error(apiErrorMessage(payload, "The report could not be deleted."));
       await mutateReports();
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : "The report could not be deleted.");
@@ -2024,6 +2059,7 @@ function OwnerAdminPage({ item }: { item: NavigationItem }) {
 
 
 export function FeaturePage({ item }: { item: NavigationItem & { group: string } }) {
+  if (item.href === "/help") return <HelpCenterPage />;
   if (item.href === "/upload") return <UploadPage item={item} />;
   if (item.href === "/visual-analytics") return <VisualAnalyticsPage item={item} />;
   if (item.href === "/india-map") return <IndiaMapPage item={item} />;
@@ -2036,6 +2072,7 @@ export function FeaturePage({ item }: { item: NavigationItem & { group: string }
   if (item.href === "/account-settings" || item.href === "/security") return <AccountSecurityPage item={item} />;
   if (item.href === "/preferences") return <PreferencesPage item={item} />;
   if (item.href === "/data-connections") return <DataConnectionsPage item={item} />;
+  if (item.href === "/tasks") return <TasksKanbanPage />;
   if (item.href === "/stock-recommendations") return <StockRecommendationsPage item={item} />;
   if (item.href === "/performance-predictions") return <ScenarioPage item={item} />;
   if (item.group === "Business analytics") return <AnalyticsPage item={item} />;

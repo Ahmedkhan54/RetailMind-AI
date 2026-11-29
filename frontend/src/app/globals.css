@@ -1572,8 +1572,15 @@ button[aria-label="Next.js Devtools"],
 /* === REPORTS === */
 .report-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* auto-fill keeps the original three-column desktop rhythm (a lone card
+     stays one third wide) while collapsing to two then one column as space
+     runs out. auto-fit would stretch a single card across the whole row. */
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: 12px;
+}
+
+.report-tile {
+  min-width: 0;
 }
 
 .report-tile [data-slot="card-content"] {
@@ -1629,6 +1636,7 @@ button[aria-label="Next.js Devtools"],
 .report-tile button {
   width: 100%;
   font-size: 12px;
+  white-space: nowrap;
   background: #1e5233;
   color: #fff;
 }
@@ -1648,6 +1656,10 @@ button[aria-label="Next.js Devtools"],
   grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr);
   align-items: start;
   gap: 14px;
+}
+
+.settings-grid > * {
+  min-width: 0;
 }
 
 .connection-detail {
@@ -3449,6 +3461,9 @@ html, body { max-width: 100%; }
   .city-analytics-layout { grid-template-columns: minmax(0, 1fr); }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .info-grid-three { grid-template-columns: minmax(0, 1fr); }
+  /* Settings/help surfaces must stack before the fixed 280px rail can crush
+     the primary card on narrow and mid-size viewports. */
+  .settings-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 1024px) {
@@ -3460,7 +3475,16 @@ html, body { max-width: 100%; }
   .workspace-footer { padding: 12px 16px 14px; }
   .upload-layout { grid-template-columns: minmax(0, 1fr); }
   .review-tools-grid { grid-template-columns: minmax(0, 1fr); }
-  .mobile-sheet { width: min(88vw, 320px) !important; }
+  /* The drawer reuses the sidebar palette. Without an explicit dark surface the
+     sheet kept its white popover background while inheriting light sidebar text
+     (1.8:1 contrast). The executive overview gradient still wins via its own
+     !important rule. */
+  .mobile-sheet {
+    width: min(88vw, 320px) !important;
+    background-color: var(--sidebar);
+    color: #f4fff7;
+  }
+  .mobile-sheet [data-slot="sheet-close"] { background: rgba(255, 255, 255, 0.1); color: #effff4; }
   .mobile-sheet .sidebar-inner { width: 100%; }
   /* Login: the story panel is decorative, so a narrow screen shows only the form. */
   .login-page { grid-template-columns: minmax(0, 1fr); }
@@ -3527,6 +3551,8 @@ html, body { max-width: 100%; }
   .india-map-toolbar { font-size: 10px; }
   .unmatched-regions span { font-size: 10px; }
   .backend-notice { align-items: flex-start; }
+  .saved-report-toolbar { grid-template-columns: minmax(0, 1fr); }
+  .report-filter-toolbar .compact-field { flex: 1 1 100%; }
   .custom-dashboard-grid { grid-template-columns: minmax(0, 1fr); }
   .custom-widget-span-1, .custom-widget-span-2, .custom-widget-span-3 { grid-column: span 1; }
   .custom-widget-actions button { width: 40px; height: 40px; }

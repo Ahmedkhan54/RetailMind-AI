@@ -22,7 +22,7 @@ from retailmind.ai.nlp import Period, QueryIntent, parse_question
 from retailmind.ai.provider import AIProvider
 from retailmind.models import Component
 from retailmind.schema import DatasetSchema
-from retailmind.utils import format_number, money, safe_divide, safe_percent
+from retailmind.utils import format_number, money, parse_dates, safe_divide, safe_percent
 
 
 CURRENCY_ROLES = {"revenue", "profit", "cost", "salary", "aov"}
@@ -147,7 +147,9 @@ def _filter_period(frame: pd.DataFrame, schema: DatasetSchema, period: tuple[pd.
     if not date_column or date_column not in frame.columns or period is None:
         return frame
     start, end = period
-    dates = pd.to_datetime(frame[date_column], format="mixed", errors="coerce")
+    # Serial Excel dates would otherwise parse to 1970 and the mask would drop
+    # every row, making period questions answer zero.
+    dates = parse_dates(frame[date_column])
     mask = dates.between(start, end + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1))
     return frame.loc[mask].copy()
 
@@ -219,7 +221,7 @@ def _compare_response(frame: pd.DataFrame, schema: DatasetSchema, intent: QueryI
         return ChatResponse("A date column is required to compare periods.", intent=intent, followups=["Which product has the highest revenue?"])
     period = intent.period
     if period is None or period.start is None or period.end is None:
-        reference = pd.to_datetime(frame[date_column], format="mixed", errors="coerce").dropna()
+        reference = parse_dates(frame[date_column]).dropna()
         reference_date = reference.max().normalize() if not reference.empty else pd.Timestamp.today().normalize()
         start = reference_date - pd.Timedelta(days=29)
         period = Period("Last 30 days", start, reference_date, start - pd.Timedelta(days=30), start - pd.Timedelta(days=1))
