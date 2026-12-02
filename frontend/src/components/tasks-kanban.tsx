@@ -297,7 +297,7 @@ export function TasksKanbanPage() {
 
           <Button
             onClick={() => setShowModal(true)}
-            className="bg-[#0f2b5c] hover:bg-[#153a7a] text-white rounded-full text-xs font-semibold px-4 h-8 flex items-center gap-1.5 shadow-sm"
+            className="bg-[#1e5233] hover:bg-[#17452a] text-white rounded-full text-xs font-semibold px-4 h-8 flex items-center gap-1.5 shadow-sm"
           >
             <Plus className="w-3.5 h-3.5" /> New Task
           </Button>
@@ -347,7 +347,7 @@ export function TasksKanbanPage() {
                       </span>
                     </div>
 
-                    <h4 className="text-xs font-bold text-slate-800 leading-snug group-hover:text-blue-600 transition-colors">
+                    <h4 className="text-xs font-bold text-slate-800 leading-snug group-hover:text-[#1e5233] transition-colors">
                       {task.title}
                     </h4>
 
@@ -399,7 +399,7 @@ export function TasksKanbanPage() {
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="e.g. Ship invoices v2"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                 />
               </div>
 
@@ -409,7 +409,7 @@ export function TasksKanbanPage() {
                   <select
                     value={newTag}
                     onChange={(e) => setNewTag(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   >
                     <option>Frontend</option>
                     <option>Backend</option>
@@ -425,7 +425,7 @@ export function TasksKanbanPage() {
                   <select
                     value={newPriority}
                     onChange={(e) => setNewPriority(e.target.value as "High" | "Medium" | "Low")}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   >
                     <option>High</option>
                     <option>Medium</option>
@@ -441,7 +441,7 @@ export function TasksKanbanPage() {
                     type="text"
                     value={newAssignee}
                     onChange={(e) => setNewAssignee(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   />
                 </div>
 
@@ -451,7 +451,7 @@ export function TasksKanbanPage() {
                     type="text"
                     value={newDueDate}
                     onChange={(e) => setNewDueDate(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   />
                 </div>
               </div>
@@ -467,7 +467,7 @@ export function TasksKanbanPage() {
                 </Button>
                 <Button
                   type="submit"
-                  className="bg-[#0f2b5c] hover:bg-[#153a7a] text-white rounded-xl text-xs font-semibold px-4"
+                  className="bg-[#1e5233] hover:bg-[#17452a] text-white rounded-xl text-xs font-semibold px-4"
                 >
                   Create task
                 </Button>

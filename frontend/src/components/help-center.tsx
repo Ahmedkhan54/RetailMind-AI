@@ -67,15 +67,15 @@ export function HelpCenterPage() {
   return (
     <div className="space-y-6">
       {/* Top Banner */}
-      <div className="bg-[#0f2b5c] text-white rounded-3xl p-6 sm:p-10 shadow-xl relative overflow-hidden">
+      <div className="bg-[#1e5233] text-white rounded-3xl p-6 sm:p-10 shadow-xl relative overflow-hidden">
         <div className="max-w-2xl relative z-10">
-          <span className="text-xs font-semibold uppercase tracking-wider text-blue-200 flex items-center gap-1.5 mb-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-[#c8e6c9] flex items-center gap-1.5 mb-2">
             <HelpCircle className="w-4 h-4" /> Help Center
           </span>
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
             How can we help?
           </h1>
-          <p className="text-xs sm:text-sm text-blue-100/90 mt-2">
+          <p className="text-xs sm:text-sm text-[#e8f5e9]/90 mt-2">
             Answers, shortcuts, and guidance whenever you need one.
           </p>
 
@@ -86,7 +86,7 @@ export function HelpCenterPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search articles or questions…"
-              className="w-full bg-white text-slate-800 text-xs pl-10 pr-4 py-2.5 rounded-xl shadow-inner focus:outline-hidden focus:ring-2 focus:ring-blue-400"
+              className="w-full bg-white text-slate-800 text-xs pl-10 pr-4 py-2.5 rounded-xl shadow-inner focus:outline-hidden focus:ring-2 focus:ring-[#c8e6c9]"
             />
           </div>
         </div>
@@ -104,14 +104,14 @@ export function HelpCenterPage() {
                 className={cn(
                   "p-3 rounded-2xl text-left transition-all flex items-center gap-3",
                   isSelected
-                    ? "bg-white text-[#0f2b5c] font-bold shadow-lg scale-102"
+                    ? "bg-white text-[#1e5233] font-bold shadow-lg scale-102"
                     : "bg-white/10 text-white hover:bg-white/15"
                 )}
               >
                 <Icon className="w-4 h-4 shrink-0" />
                 <div className="min-w-0">
                   <p className="text-xs truncate">{topic.label}</p>
-                  <p className={cn("text-[10px]", isSelected ? "text-slate-400 font-normal" : "text-blue-200")}>
+                  <p className={cn("text-[10px]", isSelected ? "text-slate-400 font-normal" : "text-[#c8e6c9]")}>
                     {topic.articles}
                   </p>
                 </div>
@@ -130,7 +130,7 @@ export function HelpCenterPage() {
             <button
               type="button"
               onClick={() => setOpenIndex((prev) => (prev === null ? 0 : null))}
-              className="text-xs text-blue-600 hover:text-blue-800 font-medium"
+              className="text-xs text-[#1e5233] hover:text-[#17452a] font-medium"
             >
               {openIndex === null ? "Show first" : "Collapse"}
             </button>
@@ -144,7 +144,7 @@ export function HelpCenterPage() {
                   <button
                     type="button"
                     onClick={() => setOpenIndex(isOpen ? null : idx)}
-                    className="w-full flex items-center justify-between text-left text-xs font-semibold text-slate-800 hover:text-blue-600 transition-colors"
+                    className="w-full flex items-center justify-between text-left text-xs font-semibold text-slate-800 hover:text-[#1e5233] transition-colors"
                   >
                     <span>{faq.q}</span>
                     {isOpen ? (
@@ -204,7 +204,7 @@ export function HelpCenterPage() {
           </div>
 
           {/* Contact Support Card */}
-          <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-sm">
+          <div className="bg-[#1a3a2a] text-white rounded-2xl p-5 shadow-sm">
             <h4 className="text-xs font-bold mb-1">Still stuck?</h4>
             <p className="text-[11px] text-slate-300 mb-4">
               Our team answers under 10 minutes, Monday to Friday.

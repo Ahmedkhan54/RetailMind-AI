@@ -3,14 +3,12 @@ import {
   Bell,
   Bot,
   Boxes,
-  BriefcaseBusiness,
   Building2,
   CheckSquare,
   CircleDollarSign,
   Clock3,
   Database,
   FileBarChart2,
-  FileSpreadsheet,
   FileText,
   Gauge,
   HelpCircle,
@@ -37,6 +35,11 @@ export type NavigationItem = {
   href: string;
   icon: LucideIcon;
   description: string;
+  /**
+   * Kept routable but out of the sidebar. The individual export pages remain
+   * reachable from Export Centre without duplicating it in the navigation.
+   */
+  hidden?: boolean;
 };
 
 export type NavigationGroup = {
@@ -96,11 +99,11 @@ export const navigationGroups: NavigationGroup[] = [
       { label: "Saved Reports", href: "/saved-reports", icon: FileBarChart2, description: "Return to reports saved from your analysis." },
       { label: "Report Builder", href: "/report-builder", icon: Wrench, description: "Shape a report from selected analytics." },
       { label: "Export Center", href: "/export-center", icon: FileText, description: "Choose an output format for your analysis." },
-      { label: "Excel Export", href: "/excel-export", icon: FileSpreadsheet, description: "Prepare a workbook from verified dataset results." },
-      { label: "PDF Export", href: "/pdf-export", icon: FileText, description: "Prepare a shareable business report." },
-      { label: "Power BI Export", href: "/power-bi-export", icon: BriefcaseBusiness, description: "Prepare a Power BI project package." },
-      { label: "PBIP / TMDL / PBIR", href: "/pbip-export", icon: PanelTop, description: "Export a Power BI project, model, or report layout." },
-      { label: "Markdown Export", href: "/markdown-export", icon: FileText, description: "Download a date-filtered Markdown report." },
+      { label: "Excel Export", href: "/excel-export", icon: FileText, description: "Prepare a workbook from verified dataset results.", hidden: true },
+      { label: "PDF Export", href: "/pdf-export", icon: FileText, description: "Prepare a shareable business report.", hidden: true },
+      { label: "Power BI Export", href: "/power-bi-export", icon: FileText, description: "Prepare a Power BI project package.", hidden: true },
+      { label: "PBIP / TMDL / PBIR", href: "/pbip-export", icon: FileText, description: "Export a Power BI project, model, or report layout.", hidden: true },
+      { label: "Markdown Export", href: "/markdown-export", icon: FileText, description: "Download a date-filtered Markdown report.", hidden: true },
     ],
   },
   {
@@ -119,6 +122,9 @@ export const navigationGroups: NavigationGroup[] = [
 export const allNavigationItems = navigationGroups.flatMap((group) =>
   group.items.map((item) => ({ ...item, group: group.label })),
 );
+
+/** Everything the sidebar renders: hidden routes stay reachable by URL only. */
+export const visibleNavigationItems = allNavigationItems.filter((item) => !item.hidden);
 
 export function getNavigationItem(section: string) {
   return allNavigationItems.find((item) => item.href.slice(1) === section);

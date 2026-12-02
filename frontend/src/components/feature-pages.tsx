@@ -1989,8 +1989,8 @@ function AccountSecurityPage({ item }: { item: NavigationItem }) {
     setSaving(true); setMessage("");
     try {
       const response = await fetch("/api/retailmind/auth/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Password could not be updated.");
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorMessage(payload, "Password could not be updated."));
       setCurrentPassword(""); setNewPassword(""); setConfirmPassword("");
       await mutate("/api/retailmind/auth/session", null, { revalidate: false });
       router.replace("/login"); router.refresh();
@@ -2005,8 +2005,8 @@ function AccountSecurityPage({ item }: { item: NavigationItem }) {
     setDeleting(true); setMessage("");
     try {
       const response = await fetch("/api/retailmind/auth/account", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ current_password: deletePassword, confirmation: deleteConfirmation }) });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Your account could not be deleted.");
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorMessage(payload, "Your account could not be deleted."));
       await mutate("/api/retailmind/auth/session", null, { revalidate: false });
       router.replace("/login"); router.refresh();
     } catch (reason) {

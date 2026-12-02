@@ -23,7 +23,7 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
-import { allNavigationItems, navigationGroups } from "@/lib/navigation";
+import { navigationGroups, visibleNavigationItems } from "@/lib/navigation";
 import { useDataset, useSession } from "@/components/providers";
 
 function Brand() {
@@ -42,7 +42,7 @@ function NavigationLinks({ activeHref, onNavigate, role }: { activeHref: string;
         <section className="navigation-group" key={group.label} aria-label={group.label}>
           <h2 className="navigation-label">{group.label}</h2>
           <div className="navigation-items">
-            {group.items.filter((item) => item.href !== "/owner-admin" || role === "owner_admin").map(({ href, label, icon: Icon }) => {
+            {group.items.filter((item) => !item.hidden && (item.href !== "/owner-admin" || role === "owner_admin")).map(({ href, label, icon: Icon }) => {
               const active = activeHref === href;
               return (
                 <Link
@@ -128,7 +128,7 @@ export function AppShell({ children, currentHref, currentLabel }: { children: Re
 
   const results = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return query ? allNavigationItems.filter((item) => `${item.label} ${item.group}`.toLowerCase().includes(query)).slice(0, 6) : [];
+    return query ? visibleNavigationItems.filter((item) => `${item.label} ${item.group}`.toLowerCase().includes(query)).slice(0, 6) : [];
   }, [search]);
 
   function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {

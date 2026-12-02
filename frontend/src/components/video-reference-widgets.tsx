@@ -52,7 +52,7 @@ export function TimeRangePills({
             className={cn(
               "px-3.5 py-1 rounded-full transition-all duration-200",
               isActive
-                ? "bg-[#0f2b5c] text-white shadow-sm font-bold"
+                ? "bg-[#1e5233] text-white shadow-sm font-bold"
                 : "hover:text-slate-900 hover:bg-slate-200/60"
             )}
           >
@@ -95,12 +95,12 @@ export function TimeTrackerWidget({ className }: { className?: string }) {
   return (
     <div
       className={cn(
-        "bg-[#0f2b5c] text-white p-5 rounded-2xl shadow-lg flex flex-col justify-between relative overflow-hidden",
+        "bg-[#1e5233] text-white p-5 rounded-2xl shadow-lg flex flex-col justify-between relative overflow-hidden",
         className
       )}
     >
       <div className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2">
-        <span className="flex items-center gap-1.5 uppercase tracking-wider text-[11px] font-semibold text-blue-200">
+        <span className="flex items-center gap-1.5 uppercase tracking-wider text-[11px] font-semibold text-[#c8e6c9]">
           <Clock className="w-3.5 h-3.5" /> Time Tracker
         </span>
         <span
@@ -122,7 +122,7 @@ export function TimeTrackerWidget({ className }: { className?: string }) {
         <button
           type="button"
           onClick={toggleRun}
-          className="flex-1 py-1.5 px-3 rounded-full bg-white text-[#0f2b5c] font-semibold text-xs flex items-center justify-center gap-1.5 hover:bg-slate-100 active:scale-95 transition-all shadow-sm"
+          className="flex-1 py-1.5 px-3 rounded-full bg-white text-[#1e5233] font-semibold text-xs flex items-center justify-center gap-1.5 hover:bg-slate-100 active:scale-95 transition-all shadow-sm"
           title={isRunning ? "Pause timer" : "Resume timer"}
         >
           {isRunning ? (
@@ -197,7 +197,7 @@ export function MeetingReminderWidget({ className }: { className?: string }) {
           <button
             type="button"
             onClick={() => setInMeeting(true)}
-            className="w-full py-2.5 px-4 rounded-xl bg-[#0f2b5c] hover:bg-[#153a7a] text-white font-semibold text-xs flex items-center justify-center gap-2 active:scale-95 transition-all shadow-sm"
+            className="w-full py-2.5 px-4 rounded-xl bg-[#1e5233] hover:bg-[#17452a] text-white font-semibold text-xs flex items-center justify-center gap-2 active:scale-95 transition-all shadow-sm"
           >
             <Video className="w-4 h-4" /> Start Meeting
           </button>
@@ -445,7 +445,7 @@ export function NotificationsDropdown() {
               <button
                 type="button"
                 onClick={markAllRead}
-                className="text-xs font-semibold text-blue-600 hover:text-blue-800 hover:underline"
+                className="text-xs font-semibold text-[#1e5233] hover:text-[#17452a] hover:underline"
               >
                 Mark all read
               </button>
@@ -562,7 +562,7 @@ export function KeyboardShortcutsListener() {
   if (!hint) return null;
 
   return (
-    <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-[#0f2b5c] text-white px-5 py-2.5 rounded-full shadow-2xl text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-bottom-3 duration-200 border border-white/20">
+    <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-[#1e5233] text-white px-5 py-2.5 rounded-full shadow-2xl text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-bottom-3 duration-200 border border-white/20">
       <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
       {hint}
     </div>

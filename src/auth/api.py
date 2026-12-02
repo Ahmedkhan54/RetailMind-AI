@@ -6,6 +6,7 @@ from datetime import date
 import json
 import logging
 import os
+import time
 from urllib.parse import quote
 from threading import Lock
 from typing import Any, Literal
@@ -16,7 +17,7 @@ from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from .service import AuthService, AuthenticationError, UserProfile
-from .email import EmailDeliveryError, send_account_email
+from .email import EmailDeliveryError, email_delivery_configured, send_account_email
 from src.storage import UploadStorageError, UploadStorageUnavailable, storage_from_environment
 
 logger = logging.getLogger(__name__)
@@ -325,10 +326,52 @@ def _public_frontend_url(path: str, token: str) -> str:
     return f"{origin}{path}{separator}token={quote(token, safe='')}"
 
 
+# --- Account email delivery health -----------------------------------------
+# One deployment-wide flag, never a per-address result: while the mail transport
+# is failing, every address gets the same answer, so these endpoints still cannot
+# be used to tell registered addresses from unknown ones.
+_EMAIL_RETRY_SECONDS = 60
+_EMAIL_FAILED_AT: float | None = None
+
+
+def _note_email_delivery(delivered: bool) -> None:
+    global _EMAIL_FAILED_AT
+    _EMAIL_FAILED_AT = None if delivered else time.monotonic()
+
+
+def _require_account_email() -> None:
+    """Refuse to promise an email this deployment cannot currently send."""
+    if not email_delivery_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Account email is not configured on this deployment. Set RESEND_API_KEY and "
+                "SMTP_FROM_EMAIL (recommended), or the SMTP_HOST, SMTP_PORT, SMTP_USERNAME, "
+                "SMTP_PASSWORD and SMTP_FROM_EMAIL fallback, on the API service."
+            ),
+        )
+    try:
+        _public_frontend_url("/login", "configuration-check")
+    except AuthenticationError:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Account email links are not configured. Set FRONTEND_URL to the public "
+                "frontend origin, for example the deployed Netlify site."
+            ),
+        ) from None
+    if _EMAIL_FAILED_AT is not None and (time.monotonic() - _EMAIL_FAILED_AT) < _EMAIL_RETRY_SECONDS:
+        raise HTTPException(
+            status_code=503,
+            detail="Account email delivery is temporarily unavailable. Please try again in a minute.",
+        )
+
+
 def _deliver_account_action(action, *, purpose: str) -> bool:
     """Email only after a token is persisted; token and credentials are never logged."""
     if action is None:
         return False
+    delivered = False
     try:
         if purpose == "password_reset":
             send_account_email(
@@ -343,14 +386,15 @@ def _deliver_account_action(action, *, purpose: str) -> bool:
                 action_label="Confirm email", action_url=_public_frontend_url("/login?action=email-verification", action.raw),
             )
         auth_service().record_activity(action.user.id, "account_email_sent")
-        return True
+        delivered = True
     except (EmailDeliveryError, AuthenticationError):
         logger.warning("Account email delivery unavailable for %s", purpose)
         try:
             auth_service().record_activity(action.user.id, "account_email_failed", "failure")
         except AuthenticationError:
             pass
-        return False
+    _note_email_delivery(delivered)
+    return delivered
 
 
 @router.post("/auth/login")
@@ -394,14 +438,24 @@ def register(payload: RegistrationRequest, response: Response) -> dict:
 
 @router.post("/auth/password-reset/request")
 def request_password_reset(payload: PasswordResetRequest) -> dict:
+    _require_account_email()
     service = auth_service()
     try:
         action = service.issue_account_action_token(payload.email, "password_reset")
     except AuthenticationError as error:
         _raise_auth_error(error, fallback_status=503)
     _deliver_account_action(action, purpose="password_reset")
-    # Identical response for unknown, throttled, and existing accounts prevents enumeration.
-    return {"ok": True, "message": "If an account exists for that email, a password reset link has been sent."}
+    # Identical wording for unknown, throttled, and existing accounts prevents
+    # enumeration. It never claims delivery happened: the shared health gate in
+    # _require_account_email is what reports a broken mail transport, for every
+    # address equally, so a failure cannot be attributed to one account.
+    return {
+        "ok": True,
+        "message": (
+            "Request received. If an account exists for that email, a password reset link will be sent. "
+            "If it does not arrive within a few minutes, try again or contact your workspace administrator."
+        ),
+    }
 
 
 @router.post("/auth/password-reset/confirm")
@@ -424,12 +478,18 @@ def confirm_email_verification(payload: VerificationRequest) -> dict:
 
 @router.post("/auth/email-verification/resend")
 def resend_email_verification(payload: PasswordResetRequest) -> dict:
+    # Kept for API compatibility; the separate Resend Confirmation screen was
+    # removed from the sign-in page, so nothing in the UI calls this route.
+    _require_account_email()
     try:
         action = auth_service().issue_account_action_token(payload.email, "email_verification")
     except AuthenticationError as error:
         _raise_auth_error(error, fallback_status=503)
     _deliver_account_action(action, purpose="email_verification")
-    return {"ok": True, "message": "If an account exists for that email, a confirmation link has been sent."}
+    return {
+        "ok": True,
+        "message": "Request received. If an account exists for that email, a confirmation link will be sent.",
+    }
 
 
 @router.get("/auth/session")

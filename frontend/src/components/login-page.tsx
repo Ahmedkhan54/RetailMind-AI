@@ -12,7 +12,17 @@ import { Input } from "@/components/ui/input";
 import { useDataset, useSession } from "@/components/providers";
 
 type AuthMode = "login" | "register";
-type RecoveryMode = "forgot" | "resend" | "reset" | "verify" | null;
+type RecoveryMode = "forgot" | "reset" | "verify" | null;
+
+/** FastAPI reports validation problems as `detail: [{ msg }]`; never show that raw. */
+function apiErrorMessage(payload: unknown, fallback: string): string {
+  const detail = (payload as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail) && typeof (detail[0] as { msg?: unknown } | null)?.msg === "string") {
+    return (detail[0] as { msg: string }).msg;
+  }
+  return fallback;
+}
 
 function recoveryFromLocation(): { mode: RecoveryMode; token: string } {
   if (typeof window === "undefined") return { mode: null, token: "" };
@@ -52,8 +62,8 @@ export function LoginPage({ redirectTo }: { redirectTo: string }) {
     setError("");
     try {
       if (recoveryMode === "reset" && password !== confirmPassword) throw new Error("Passwords do not match.");
-      const endpoint = recoveryMode === "forgot" ? "password-reset/request" : recoveryMode === "resend" ? "email-verification/resend" : recoveryMode === "reset" ? "password-reset/confirm" : recoveryMode === "verify" ? "email-verification/confirm" : mode === "login" ? "login" : "register";
-      const body = recoveryMode === "forgot" || recoveryMode === "resend" ? { email: email.trim() }
+      const endpoint = recoveryMode === "forgot" ? "password-reset/request" : recoveryMode === "reset" ? "password-reset/confirm" : recoveryMode === "verify" ? "email-verification/confirm" : mode === "login" ? "login" : "register";
+      const body = recoveryMode === "forgot" ? { email: email.trim() }
         : recoveryMode === "reset" ? { token: recoveryToken, new_password: password }
         : recoveryMode === "verify" ? { token: recoveryToken }
         : mode === "login" ? { email: email.trim(), password }
@@ -64,7 +74,7 @@ export function LoginPage({ redirectTo }: { redirectTo: string }) {
         body: JSON.stringify(body),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Authentication could not be completed.");
+      if (!response.ok) throw new Error(apiErrorMessage(payload, "Authentication could not be completed."));
       if (recoveryMode) {
         setNotice(payload.message || "Request completed.");
         if (recoveryMode === "reset" || recoveryMode === "verify") { setRecoveryMode(null); setRecoveryToken(""); setPassword(""); setConfirmPassword(""); }
@@ -81,8 +91,8 @@ export function LoginPage({ redirectTo }: { redirectTo: string }) {
   }
 
   const isRecovery = recoveryMode !== null;
-  const title = recoveryMode === "forgot" ? "Reset your password" : recoveryMode === "resend" ? "Resend confirmation" : recoveryMode === "reset" ? "Choose a new password" : recoveryMode === "verify" ? "Confirm your email" : mode === "login" ? "Welcome back" : "Create your account";
-  const subtitle = recoveryMode === "forgot" ? "Enter your work email and we will send a secure reset link if an account exists." : recoveryMode === "resend" ? "Enter your work email and we will send a new confirmation link if an account exists." : recoveryMode === "reset" ? "Use a strong password of at least 12 characters." : recoveryMode === "verify" ? "Confirm your email address to complete account setup." : mode === "login" ? "Sign in to continue to your business overview." : "Use your work email to create a private workspace.";
+  const title = recoveryMode === "forgot" ? "Reset your password" : recoveryMode === "reset" ? "Choose a new password" : recoveryMode === "verify" ? "Confirm your email" : mode === "login" ? "Welcome back" : "Create your account";
+  const subtitle = recoveryMode === "forgot" ? "Enter your work email and we will send a secure reset link if an account exists." : recoveryMode === "reset" ? "Use a strong password of at least 12 characters." : recoveryMode === "verify" ? "Confirm your email address to complete account setup." : mode === "login" ? "Sign in to continue to your business overview." : "Use your work email to create a private workspace.";
 
   function guardComposition(event: KeyboardEvent<HTMLFormElement>) {
     if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
@@ -134,11 +144,11 @@ export function LoginPage({ redirectTo }: { redirectTo: string }) {
                 {mode === "register" && !isRecovery ? <div className="login-field"><label htmlFor="phone">Phone <span>(optional)</span></label><Input id="phone" type="tel" autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value)} maxLength={40} /></div> : null}
                 {recoveryMode !== "forgot" && recoveryMode !== "verify" ? <div className="login-field"><label htmlFor="password">Password {(mode === "register" || recoveryMode === "reset") ? <span>(12 characters minimum)</span> : null}</label><span className="password-input-wrap"><Input id="password" type={showPassword ? "text" : "password"} autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={(event) => setPassword(event.target.value)} minLength={(mode === "register" || recoveryMode === "reset") ? 12 : 1} maxLength={1024} required /><button className="password-visibility" type="button" onClick={() => setShowPassword((shown) => !shown)} aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword}>{showPassword ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}</button></span></div> : null}
                 {recoveryMode === "reset" ? <div className="login-field"><label htmlFor="confirm-password">Confirm new password</label><Input id="confirm-password" type={showPassword ? "text" : "password"} autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} minLength={12} maxLength={1024} required /></div> : null}
-                {mode === "login" && !isRecovery ? <div className="login-assistance"><button className="forgot-password-link" type="button" onClick={() => { setRecoveryMode("forgot"); setError(""); setNotice(""); }}>Forgot password?</button><button className="forgot-password-link" type="button" onClick={() => { setRecoveryMode("resend"); setError(""); setNotice(""); }}>Resend confirmation email</button></div> : null}
+                {mode === "login" && !isRecovery ? <div className="login-assistance"><button className="forgot-password-link" type="button" onClick={() => { setRecoveryMode("forgot"); setError(""); setNotice(""); }}>Forgot password?</button></div> : null}
                 {error ? <p className="login-error" role="alert">{error}</p> : null}
                 {notice ? <p className="login-notice" role="status">{notice}</p> : null}
                 <Button className="login-submit" type="submit" disabled={submitting || sessionLoading}>
-                  {submitting ? "Please wait…" : recoveryMode === "forgot" ? "Send reset link" : recoveryMode === "resend" ? "Resend confirmation" : recoveryMode === "reset" ? "Update password" : recoveryMode === "verify" ? "Confirm email" : mode === "login" ? "Sign in to workspace" : "Create account"}
+                  {submitting ? "Please wait…" : recoveryMode === "forgot" ? "Send reset link" : recoveryMode === "reset" ? "Update password" : recoveryMode === "verify" ? "Confirm email" : mode === "login" ? "Sign in to workspace" : "Create account"}
                   {!submitting ? <ArrowRight data-icon="inline-end" aria-hidden="true" /> : null}
                 </Button>
               </form>

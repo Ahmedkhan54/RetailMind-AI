@@ -24,7 +24,7 @@ for (const viewport of viewports) {
   });
 }
 
-test("password visibility, registration, reset, and resend controls work in the real login UI", async ({ page }) => {
+test("password visibility, registration, and reset controls work in the real login UI", async ({ page }) => {
   await page.goto("/login", { waitUntil: "networkidle" });
   const password = page.getByRole("textbox", { name: "Password" });
   await expect(password).toHaveAttribute("type", "password");
@@ -42,9 +42,9 @@ test("password visibility, registration, reset, and resend controls work in the 
   await expect(page.getByRole("heading", { name: "Reset your password" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Send reset link" })).toBeVisible();
   await page.getByRole("button", { name: "Back to sign in" }).click();
-  await page.getByRole("button", { name: "Resend confirmation email" }).click();
-  await expect(page.getByRole("heading", { name: "Resend confirmation" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Resend confirmation" })).toBeVisible();
+  // The separate Resend Confirmation screen was removed; only Forgot Password remains.
+  await expect(page.getByRole("button", { name: "Resend confirmation email" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Forgot password?" })).toBeVisible();
 });
 
 test("every workspace route resolves without a Next.js not-found response", async ({ page }) => {
