@@ -128,17 +128,41 @@ class AuthService:
         finally:
             cursor.close(); connection.close()
 
-    def record_login_failure(self, email: str) -> None:
-        """Record a failed attempt without persisting a password or email address."""
+    def record_login_failure(self, email: str) -> int | None:
+        """Record a failed attempt without persisting a password or email address.
+
+        Returns the matching account id when one exists, so the API layer can
+        decide (without changing its response) whether repeated failures merit a
+        security notice to the account owner.
+        """
         connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
         try:
             cursor.execute("SELECT id FROM users WHERE email = %s", (normalise_email(email),))
             row = cursor.fetchone()
             self._audit(cursor, row["id"] if row else None, "login_failed", "failure")
             connection.commit()
+            return int(row["id"]) if row else None
         except Exception:
             connection.rollback()
             logger.exception("Login-failure audit write failed")
+            return None
+        finally:
+            cursor.close(); connection.close()
+
+    def recent_failed_login_count(self, user_id: int, *, minutes: int = 15) -> int:
+        """Count this account's recorded failures inside a short recent window."""
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=max(1, minutes))
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            cursor.execute(
+                "SELECT COUNT(*) AS total FROM audit_logs WHERE user_id = %s AND event_type = 'login_failed' AND created_at >= %s",
+                (user_id, cutoff),
+            )
+            row = cursor.fetchone()
+            return int(row["total"]) if row else 0
+        except Exception:
+            logger.exception("Login-failure count failed")
+            return 0
         finally:
             cursor.close(); connection.close()
 
@@ -601,18 +625,20 @@ class AuthService:
         finally:
             cursor.close(); connection.close()
 
-    def reset_password_with_token(self, token: str, new_password: str) -> None:
+    def reset_password_with_token(self, token: str, new_password: str) -> str:
+        """Complete a reset; returns the account email so a notice can be sent."""
         _validate_registration("valid", "placeholder@example.com", new_password)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
         try:
-            cursor.execute("SELECT t.id, t.user_id FROM account_action_tokens t INNER JOIN users u ON u.id = t.user_id WHERE t.token_hash = %s AND t.purpose = 'password_reset' AND t.used_at IS NULL AND t.expires_at > CURRENT_TIMESTAMP AND u.account_status = 'active' FOR UPDATE", (token_hash,))
+            cursor.execute("SELECT t.id, t.user_id, u.email FROM account_action_tokens t INNER JOIN users u ON u.id = t.user_id WHERE t.token_hash = %s AND t.purpose = 'password_reset' AND t.used_at IS NULL AND t.expires_at > CURRENT_TIMESTAMP AND u.account_status = 'active' FOR UPDATE", (token_hash,))
             row = cursor.fetchone()
             if not row: raise AuthenticationError("This password reset link is invalid or has expired.")
             cursor.execute("UPDATE users SET password_hash = %s, session_version = session_version + 1 WHERE id = %s", (PASSWORD_HASHER.hash(new_password), row["user_id"]))
             cursor.execute("UPDATE account_action_tokens SET used_at = CURRENT_TIMESTAMP WHERE id = %s AND used_at IS NULL", (row["id"],))
             self._audit(cursor, row["user_id"], "password_reset_completed")
             connection.commit()
+            return str(row["email"])
         except AuthenticationError:
             connection.rollback(); raise
         except Exception as error:

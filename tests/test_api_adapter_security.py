@@ -51,6 +51,10 @@ class StubAuthService:
     def require_owner_admin(self, user_id: int) -> None:
         raise AuthenticationError("Owner administrator access is required.")
 
+    def record_activity(self, user_id: int | None, event: str, status: str = "success") -> None:
+        """Activity notices use the same audit contract as the real service."""
+        return None
+
 
 @pytest.fixture
 def stub_auth(monkeypatch):
@@ -595,6 +599,9 @@ def test_registration_succeeds_when_the_verification_email_cannot_be_issued(monk
 
         def get_current_role(self, user_id: int) -> str:
             return "user"
+
+        def record_activity(self, user_id: int | None, event: str, status: str = "success") -> None:
+            return None
 
     monkeypatch.setattr(auth_api, "auth_service", lambda: RegistrationStub())
     response = Response()

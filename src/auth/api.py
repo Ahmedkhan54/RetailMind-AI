@@ -2,7 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime, timezone
 import json
 import logging
 import os
@@ -17,7 +17,12 @@ from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from .service import AuthService, AuthenticationError, UserProfile
-from .email import EmailDeliveryError, email_delivery_configured, send_account_email
+from .email import (
+    DEFAULT_SECURITY_NOTE,
+    EmailDeliveryError,
+    email_delivery_configured,
+    send_account_email,
+)
 from src.storage import UploadStorageError, UploadStorageUnavailable, storage_from_environment
 
 logger = logging.getLogger(__name__)
@@ -345,9 +350,10 @@ def _require_account_email() -> None:
         raise HTTPException(
             status_code=503,
             detail=(
-                "Account email is not configured on this deployment. Set RESEND_API_KEY and "
-                "SMTP_FROM_EMAIL (recommended), or the SMTP_HOST, SMTP_PORT, SMTP_USERNAME, "
-                "SMTP_PASSWORD and SMTP_FROM_EMAIL fallback, on the API service."
+                "Account email is not configured on this deployment. Set BREVO_API_KEY and "
+                "BREVO_SENDER_EMAIL (recommended), RESEND_API_KEY and SMTP_FROM_EMAIL, or the "
+                "SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM_EMAIL "
+                "fallback, on the API service."
             ),
         )
     try:
@@ -397,6 +403,111 @@ def _deliver_account_action(action, *, purpose: str) -> bool:
     return delivered
 
 
+# --- account activity notices ----------------------------------------------
+# These are best effort by design: a registered user must still be able to sign
+# in, reset a password or delete an account when the mail provider is down. A
+# failed notice is recorded as an audit event and never changes the response.
+_LOGIN_NOTICE_SECONDS = 15 * 60
+_SECURITY_ALERT_SECONDS = 60 * 60
+_FAILED_LOGIN_ALERT_THRESHOLD = 5
+_LOGIN_NOTICE_SENT: dict[int, float] = {}
+_SECURITY_ALERT_SENT: dict[int, float] = {}
+_NOTICE_LOCK = Lock()
+
+
+def _format_utc(moment: datetime | None = None) -> str:
+    value = moment or datetime.now(timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+
+
+def _send_notice(
+    *, recipient: str, subject: str, heading: str, body: str, user_id: int | None = None,
+    details: tuple[tuple[str, str], ...] = (), security_note: str | None = None,
+    action_label: str = "", action_url: str = "",
+) -> bool:
+    """Send one branded notice; returns whether the provider accepted it."""
+    if not email_delivery_configured():
+        return False
+    try:
+        send_account_email(
+            recipient=recipient, subject=subject, heading=heading, body=body,
+            details=tuple(details), action_label=action_label, action_url=action_url,
+            security_note=DEFAULT_SECURITY_NOTE if security_note is None else security_note,
+        )
+    except (EmailDeliveryError, AuthenticationError):
+        logger.warning("Account notice email was not delivered")
+        if user_id is not None:
+            try:
+                auth_service().record_activity(user_id, "account_email_failed", "failure")
+            except AuthenticationError:
+                pass
+        return False
+    if user_id is not None:
+        try:
+            auth_service().record_activity(user_id, "account_email_sent")
+        except AuthenticationError:
+            pass
+    return True
+
+
+def _notify_successful_login(user: UserProfile) -> bool:
+    """Sign-in alert, at most one per user per window, never for failed attempts."""
+    now = time.monotonic()
+    with _NOTICE_LOCK:
+        previous = _LOGIN_NOTICE_SENT.get(user.id)
+        if previous is not None and (now - previous) < _LOGIN_NOTICE_SECONDS:
+            return False
+        _LOGIN_NOTICE_SENT[user.id] = now
+    return _send_notice(
+        recipient=user.email,
+        user_id=user.id,
+        subject="New sign-in to your RetailMind AI account",
+        heading="New sign-in to your account",
+        body=(
+            "Your RetailMind AI account was signed in to successfully. If this was you, "
+            "no action is needed."
+        ),
+        details=(("Date and time", _format_utc()), ("Account", user.email)),
+        security_note=(
+            "If you do not recognise this sign-in, change your password immediately and "
+            "contact your workspace administrator."
+        ),
+    )
+
+
+def _maybe_alert_failed_logins(service: AuthService, email: str, account_id: int | None) -> None:
+    """Alert the owner after repeated failures, without changing the 401 response."""
+    if account_id is None or not email_delivery_configured():
+        return
+    try:
+        attempts = service.recent_failed_login_count(account_id)
+    except AuthenticationError:
+        return
+    if attempts < _FAILED_LOGIN_ALERT_THRESHOLD:
+        return
+    now = time.monotonic()
+    with _NOTICE_LOCK:
+        previous = _SECURITY_ALERT_SENT.get(account_id)
+        if previous is not None and (now - previous) < _SECURITY_ALERT_SECONDS:
+            return
+        _SECURITY_ALERT_SENT[account_id] = now
+    _send_notice(
+        recipient=email,
+        user_id=account_id,
+        subject="Repeated sign-in attempts on your RetailMind AI account",
+        heading="Repeated sign-in attempts blocked",
+        body=(
+            f"We recorded {attempts} failed sign-in attempts for your account in the last "
+            "15 minutes. No session was created and your password was not changed."
+        ),
+        details=(("Date and time", _format_utc()),),
+        security_note=(
+            "If these attempts were not yours, reset your password. Your account remains "
+            "protected by the existing sign-in checks."
+        ),
+    )
+
+
 @router.post("/auth/login")
 def login(payload: LoginRequest, response: Response) -> dict:
     service = auth_service()
@@ -405,9 +516,14 @@ def login(payload: LoginRequest, response: Response) -> dict:
         session = service.create_user_session(user.id, SESSION_LIFETIME_SECONDS)
     except AuthenticationError as error:
         if str(error) == "Invalid email or password.":
-            service.record_login_failure(payload.email)
+            account_id = service.record_login_failure(payload.email)
+            # A failed attempt never sends the sign-in notice; it may only raise
+            # a security alert once several failures are recorded.
+            _maybe_alert_failed_logins(service, payload.email, account_id)
         _raise_auth_error(error, fallback_status=401)
     _set_session_cookie(response, session.id, session.secret)
+    # Authentication has already succeeded at this point.
+    _notify_successful_login(user)
     return {"user": _safe_profile(user), "role": service.get_current_role(user.id)}
 
 
@@ -420,10 +536,26 @@ def register(payload: RegistrationRequest, response: Response) -> dict:
     except AuthenticationError as error:
         _raise_auth_error(error)
     _set_session_cookie(response, session.id, session.secret)
-    # This is deliberately registration-only: normal sign-in never sends a welcome email.
-    # Welcome mail is best effort. The account and its session already exist at
-    # this point, so a token-store or SMTP failure must not turn a successful
+    # This is deliberately registration-only: normal sign-in never sends a welcome
+    # email. Both messages are best effort; the account and its session already
+    # exist, so a token-store or provider failure must not turn a successful
     # registration into a 500 that leaves the client without a session.
+    _send_notice(
+        recipient=user.email,
+        user_id=user.id,
+        subject="Welcome to RetailMind AI",
+        heading=f"Welcome to RetailMind AI, {user.full_name}",
+        body=(
+            "Your RetailMind AI account was created successfully. You can now upload "
+            "data and open your dashboards.\n\n"
+            "A separate email contains a link to confirm this address, which keeps "
+            "account recovery and security notices working."
+        ),
+        details=(("Account", user.email), ("Created", _format_utc())),
+        security_note=(
+            "Keep your password private. RetailMind AI never asks for it by email."
+        ),
+    )
     try:
         action = service.issue_account_action_token(user.email, "email_verification", min_interval_seconds=0)
         email_sent = _deliver_account_action(action, purpose="email_verification")
@@ -461,9 +593,24 @@ def request_password_reset(payload: PasswordResetRequest) -> dict:
 @router.post("/auth/password-reset/confirm")
 def confirm_password_reset(payload: PasswordResetConfirm) -> dict:
     try:
-        auth_service().reset_password_with_token(payload.token, payload.new_password)
+        recipient = auth_service().reset_password_with_token(payload.token, payload.new_password)
     except AuthenticationError as error:
         _raise_auth_error(error)
+    if isinstance(recipient, str) and recipient:
+        _send_notice(
+            recipient=recipient,
+            subject="Your RetailMind AI password was reset",
+            heading="Your password was reset",
+            body=(
+                "The password for your RetailMind AI account was changed with a password "
+                "reset link. All other sessions have been signed out."
+            ),
+            details=(("Date and time", _format_utc()), ("Account", recipient)),
+            security_note=(
+                "If you did not make this change, reset your password again immediately "
+                "and contact your workspace administrator."
+            ),
+        )
     return {"ok": True, "message": "Password updated. Sign in with your new password."}
 
 
@@ -537,6 +684,21 @@ def update_password(
         auth_service().change_password(user.id, payload.current_password, payload.new_password)
     except AuthenticationError as error:
         _raise_auth_error(error)
+    _send_notice(
+        recipient=user.email,
+        user_id=user.id,
+        subject="Your RetailMind AI password was changed",
+        heading="Your password was changed",
+        body=(
+            "The password for your RetailMind AI account was changed successfully. Every "
+            "other session has been signed out."
+        ),
+        details=(("Date and time", _format_utc()), ("Account", user.email)),
+        security_note=(
+            "If you did not change your password, use the forgot-password link "
+            "immediately and contact your workspace administrator."
+        ),
+    )
     _clear_session_cookie(response)
     return {"ok": True, "message": "Password updated. Sign in again with your new password."}
 
@@ -564,6 +726,22 @@ def delete_account(
         # now-unreferenced private object using storage lifecycle controls.
         cleanup_complete = False
         logger.error("Account deleted but one or more private upload objects need cleanup")
+    # Sent after the deletion commits; the address is known from the authenticated
+    # profile, and no audit row references the removed account.
+    _send_notice(
+        recipient=user.email,
+        subject="Your RetailMind AI account was deleted",
+        heading="Your account was deleted",
+        body=(
+            "Your RetailMind AI account and its sessions, saved reports, goals, preferences "
+            "and uploaded-file records were permanently deleted."
+        ),
+        details=(("Date and time", _format_utc()), ("Account", user.email)),
+        security_note=(
+            "If you did not request this deletion, contact your workspace administrator "
+            "immediately."
+        ),
+    )
     _clear_session_cookie(response)
     return {
         "ok": True,
