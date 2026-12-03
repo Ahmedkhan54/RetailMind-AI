@@ -22,6 +22,7 @@ from .email import (
     EmailDeliveryError,
     email_delivery_configured,
     send_account_email,
+    smtp_suppressed_by_host,
 )
 from src.storage import UploadStorageError, UploadStorageUnavailable, storage_from_environment
 
@@ -347,13 +348,19 @@ def _note_email_delivery(delivered: bool) -> None:
 def _require_account_email() -> None:
     """Refuse to promise an email this deployment cannot currently send."""
     if not email_delivery_configured():
+        blocked_smtp = (
+            " The SMTP settings on this service are ignored because Render blocks outbound "
+            "SMTP ports 25/465/587."
+            if smtp_suppressed_by_host()
+            else ""
+        )
         raise HTTPException(
             status_code=503,
             detail=(
                 "Account email is not configured on this deployment. Set BREVO_API_KEY and "
                 "BREVO_SENDER_EMAIL (recommended), RESEND_API_KEY and SMTP_FROM_EMAIL, or the "
                 "SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM_EMAIL "
-                "fallback, on the API service."
+                "fallback, on the API service." + blocked_smtp
             ),
         )
     try:
@@ -436,12 +443,16 @@ def _send_notice(
         )
     except (EmailDeliveryError, AuthenticationError):
         logger.warning("Account notice email was not delivered")
+        # A failed notice is real evidence the transport is down: make the
+        # account-email gate report it instead of promising the next send.
+        _note_email_delivery(False)
         if user_id is not None:
             try:
                 auth_service().record_activity(user_id, "account_email_failed", "failure")
             except AuthenticationError:
                 pass
         return False
+    _note_email_delivery(True)
     if user_id is not None:
         try:
             auth_service().record_activity(user_id, "account_email_sent")

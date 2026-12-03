@@ -32,6 +32,16 @@ RESEND_TIMEOUT_SECONDS = 10
 DELIVERY_FAILED = "Email delivery is temporarily unavailable."
 DEFAULT_SECURITY_NOTE = "If you did not request this, you can safely ignore this email."
 _SUPPORT_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+_PROVIDER_KEY_VARS = {"Brevo": "BREVO_API_KEY", "Resend": "RESEND_API_KEY"}
+_WARNED: set[str] = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    """Log a configuration problem once per process, so logs stay readable."""
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    logger.warning(message)
 
 
 class EmailDeliveryError(Exception):
@@ -60,12 +70,55 @@ def _sender() -> tuple[str, str]:
     return sender, name
 
 
+def brevo_sender_source() -> str:
+    """Where Brevo's sender address comes from: ``brevo``, ``shared`` or ``none``.
+
+    ``none`` also covers a deployment with no Brevo key at all, so a status
+    reader cannot mistake an unused shared sender for a working Brevo sender.
+    No address is returned, so this is safe to expose on a readiness endpoint.
+    """
+    if not _brevo_key():
+        return "none"
+    if os.getenv("BREVO_SENDER_EMAIL", "").strip():
+        return "brevo"
+    return "shared" if _sender()[0] else "none"
+
+
 def _brevo_sender() -> tuple[str, str]:
-    """Brevo's own sender settings win, then the shared sender settings."""
+    """Brevo's own sender settings win, then the shared sender settings.
+
+    The fallback is still allowed so an existing deployment that already sends
+    from a Brevo-verified ``SMTP_FROM_EMAIL`` keeps working, but it is no longer
+    silent: Brevo rejects unverified senders with HTTP 400, which is
+    indistinguishable from other failures without this warning.
+    """
     shared_email, shared_name = _sender()
-    email = os.getenv("BREVO_SENDER_EMAIL", "").strip() or shared_email
+    email = os.getenv("BREVO_SENDER_EMAIL", "").strip()
     name = os.getenv("BREVO_SENDER_NAME", "").strip() or shared_name
+    if not email:
+        email = shared_email
+        if email:
+            _warn_once(
+                "brevo_sender_fallback",
+                "BREVO_SENDER_EMAIL is not set; Brevo will send from SMTP_FROM_EMAIL. "
+                "Brevo rejects senders that are not verified (HTTP 400), so set "
+                "BREVO_SENDER_EMAIL to an address or domain verified in Brevo.",
+            )
     return email, name
+
+
+def _flag_enabled(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def on_render() -> bool:
+    """True when this process runs on Render, which blocks outbound SMTP."""
+    return _flag_enabled("RENDER")
+
+
+def smtp_allowed_on_render() -> bool:
+    """SMTP is opt-in on Render because that host blocks ports 25, 465 and 587."""
+    return _flag_enabled("SMTP_ALLOW_ON_RENDER")
 
 
 def _smtp_settings() -> tuple[str, int, str, str]:
@@ -101,13 +154,31 @@ def resend_configured() -> bool:
     return bool(_resend_key() and _sender()[0])
 
 
-def smtp_configured() -> bool:
-    """True when the SMTP fallback has all of its settings. No network access."""
+def smtp_settings_present() -> bool:
+    """True when the SMTP variables are complete, regardless of the host."""
     try:
         _smtp_settings()
     except EmailNotConfigured:
         return False
     return bool(_sender()[0])
+
+
+def smtp_configured() -> bool:
+    """True when the SMTP fallback can actually work on this host.
+
+    Render blocks outbound SMTP on ports 25, 465 and 587, so a complete-looking
+    SMTP configuration there is a guaranteed failure. It is ignored unless the
+    operator sets ``SMTP_ALLOW_ON_RENDER=1`` (for example on a paid host that
+    permits SMTP), instead of masking a missing HTTPS provider.
+    """
+    if on_render() and not smtp_allowed_on_render():
+        return False
+    return smtp_settings_present()
+
+
+def smtp_suppressed_by_host() -> bool:
+    """SMTP variables are complete but Render blocks the ports they need."""
+    return on_render() and not smtp_allowed_on_render() and smtp_settings_present()
 
 
 def email_provider() -> str:
@@ -123,6 +194,58 @@ def email_provider() -> str:
 
 def email_delivery_configured() -> bool:
     return email_provider() != "none"
+
+
+def email_status() -> dict[str, object]:
+    """Deployment-wide mail configuration for health checks.
+
+    Only booleans, the provider name and the sender *source* are reported: no
+    address, key, host or message content ever leaves the process.
+    """
+    return {
+        "provider": email_provider(),
+        "configured": email_delivery_configured(),
+        "brevo": brevo_configured(),
+        "resend": resend_configured(),
+        "smtp": smtp_configured(),
+        "brevo_sender_source": brevo_sender_source(),
+        "smtp_suppressed_on_render": smtp_suppressed_by_host(),
+    }
+
+
+def log_email_configuration() -> str:
+    """Log the mail transport once at startup and return the provider name."""
+    provider = email_provider()
+    if provider == "none":
+        logger.warning(
+            "Account email is NOT configured: registration, verification and password "
+            "reset links will not be sent. Set BREVO_API_KEY and BREVO_SENDER_EMAIL "
+            "(or RESEND_API_KEY) on the API service."
+        )
+    elif provider == "smtp" and on_render():
+        logger.warning(
+            "Account email provider: SMTP because SMTP_ALLOW_ON_RENDER is set. Render blocks "
+            "outbound SMTP on ports 25/465/587, so delivery can still fail; BREVO_API_KEY "
+            "with BREVO_SENDER_EMAIL avoids the restriction entirely."
+        )
+    elif provider == "smtp":
+        logger.warning(
+            "Account email provider: SMTP (this process is not on Render: RENDER is not set). "
+            "Render blocks outbound SMTP on ports 25/465/587, so a Render deployment needs "
+            "BREVO_API_KEY with BREVO_SENDER_EMAIL."
+        )
+    else:
+        logger.info("Account email provider: %s (HTTPS API)", provider)
+    if smtp_suppressed_by_host():
+        logger.warning(
+            "SMTP settings are present but ignored because Render blocks outbound SMTP. "
+            "Remove the SMTP_* variables or set SMTP_ALLOW_ON_RENDER=1 on a host that "
+            "permits SMTP."
+        )
+    if provider == "brevo" and brevo_sender_source() == "shared":
+        # Emits the BREVO_SENDER_EMAIL warning at startup, not after a failure.
+        _brevo_sender()
+    return provider
 
 
 def uses_implicit_tls(port: int) -> bool:
@@ -212,11 +335,31 @@ def _render(
 # --- transports ------------------------------------------------------------
 
 
+def _operator_hint(provider: str, status: int) -> str:
+    """Explain a provider rejection in operational terms; names no secret."""
+    key_var = _PROVIDER_KEY_VARS.get(provider, "the provider API key")
+    sender_var = "BREVO_SENDER_EMAIL" if provider == "Brevo" else "SMTP_FROM_EMAIL"
+    if status == 400:
+        return f"verify that {sender_var} is a sender or domain verified by {provider}"
+    if status == 401:
+        return f"{key_var} is missing, revoked or wrong"
+    if status == 402:
+        return f"the {provider} account has no sending credits left"
+    if status == 403:
+        return f"{key_var} may not send from this sender; check its scopes and verified senders"
+    if status == 429:
+        return f"the {provider} rate limit or daily quota was reached"
+    if 500 <= status < 600:
+        return f"{provider} reported a temporary server problem; it is retried on the next request"
+    return "the message was not accepted"
+
+
 def _post_json(*, url: str, payload: dict, headers: dict[str, str], provider: str, timeout: int) -> None:
     """POST a JSON payload and raise unless the provider accepted it.
 
-    Only the provider name, the HTTP status code or the exception type is
-    logged; the key, recipient and message body never reach the log.
+    Only the provider name, the HTTP status code, an operator hint or the
+    exception type is logged; the key, recipient and message body never reach
+    the log.
     """
     request = urllib.request.Request(
         url,
@@ -231,7 +374,12 @@ def _post_json(*, url: str, payload: dict, headers: dict[str, str], provider: st
     except urllib.error.HTTPError as error:
         # HTTPError carries the provider's response body, which may echo the
         # recipient; only the status code is recorded.
-        logger.warning("%s rejected account email: HTTP %s", provider, error.code)
+        logger.warning(
+            "%s rejected account email: HTTP %s (%s)",
+            provider,
+            error.code,
+            _operator_hint(provider, error.code),
+        )
         raise EmailDeliveryError(DELIVERY_FAILED) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         logger.warning("%s account email transport failed: %s", provider, type(error).__name__)

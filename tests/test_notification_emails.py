@@ -25,6 +25,7 @@ CLEARED = (
     "BREVO_API_KEY", "BREVO_SENDER_EMAIL", "BREVO_SENDER_NAME", "SUPPORT_EMAIL",
     "RESEND_API_KEY", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_USERNAME",
     "SMTP_PASSWORD", "SMTP_FROM_EMAIL", "SMTP_FROM_NAME", "FRONTEND_URL",
+    "RENDER", "SMTP_ALLOW_ON_RENDER",
 )
 
 
@@ -134,10 +135,12 @@ def isolated_settings(monkeypatch):
     auth_api._EMAIL_FAILED_AT = None
     auth_api._LOGIN_NOTICE_SENT.clear()
     auth_api._SECURITY_ALERT_SENT.clear()
+    account_email._WARNED.clear()
     yield
     auth_api._EMAIL_FAILED_AT = None
     auth_api._LOGIN_NOTICE_SENT.clear()
     auth_api._SECURITY_ALERT_SENT.clear()
+    account_email._WARNED.clear()
 
 
 @pytest.fixture
@@ -446,3 +449,212 @@ def test_no_secret_leaks_into_notification_logs(brevo_env, monkeypatch, caplog) 
 
     assert "xkeysib-test-placeholder-key" not in caplog.text
     assert "customer@example.com" not in caplog.text
+
+
+def test_render_ignores_smtp_unless_explicitly_allowed(monkeypatch) -> None:
+    """A complete SMTP setup must not look usable on a host that blocks SMTP."""
+    monkeypatch.setenv("RENDER", "true")
+    _smtp_env(monkeypatch)
+
+    assert account_email.smtp_settings_present() is True
+    assert account_email.smtp_configured() is False
+    assert account_email.email_provider() == "none"
+    assert account_email.email_delivery_configured() is False
+    assert account_email.email_status()["smtp_suppressed_on_render"] is True
+
+    monkeypatch.setenv("SMTP_ALLOW_ON_RENDER", "1")
+    assert account_email.smtp_configured() is True
+    assert account_email.email_provider() == "smtp"
+
+
+def test_unconfigured_email_reports_the_blocked_smtp_reason(monkeypatch) -> None:
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_USERNAME", "mailer")
+    monkeypatch.setenv("SMTP_PASSWORD", "placeholder-password")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "no-reply@retailmind.example")
+    monkeypatch.setenv("FRONTEND_URL", "https://retailmind.example.netlify.app")
+
+    with pytest.raises(HTTPException) as refused:
+        auth_api._require_account_email()
+
+    assert refused.value.status_code == 503
+    assert "Render blocks outbound SMTP" in refused.value.detail
+    assert "placeholder-password" not in refused.value.detail
+
+
+def test_brevo_sender_fallback_is_warned_once(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test-placeholder-key")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "no-reply@retailmind.example")
+
+    assert account_email.brevo_configured() is True
+    assert account_email.brevo_sender_source() == "shared"
+    account_email._brevo_sender()
+    account_email._brevo_sender()
+
+    assert caplog.text.count("BREVO_SENDER_EMAIL is not set") == 1
+    assert "xkeysib-test-placeholder-key" not in caplog.text
+
+
+def test_email_status_reports_no_addresses_or_keys(brevo_env) -> None:
+    status = account_email.email_status()
+
+    assert status == {
+        "provider": "brevo",
+        "configured": True,
+        "brevo": True,
+        "resend": False,
+        "smtp": False,
+        "brevo_sender_source": "brevo",
+        "smtp_suppressed_on_render": False,
+    }
+    assert "no-reply@retailmind.example" not in json.dumps(status)
+    assert "xkeysib-test-placeholder-key" not in json.dumps(status)
+
+
+def test_rejection_log_explains_the_likely_cause(brevo_env, monkeypatch, caplog) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(
+        account_email.urllib.request, "urlopen", lambda request, timeout=None: (_ for _ in ()).throw(_http_error(400))
+    )
+
+    with pytest.raises(account_email.EmailDeliveryError):
+        account_email.send_account_email(recipient="c@example.com", subject="s", heading="h", body="b")
+
+    assert "Brevo rejected account email: HTTP 400" in caplog.text
+    assert "BREVO_SENDER_EMAIL" in caplog.text
+    assert "xkeysib-test-placeholder-key" not in caplog.text
+    assert "c@example.com" not in caplog.text
+
+
+def test_failed_notice_trips_the_account_email_gate(brevo_env, monkeypatch) -> None:
+    monkeypatch.setattr(
+        account_email.urllib.request, "urlopen", lambda request, timeout=None: (_ for _ in ()).throw(_http_error(503))
+    )
+    _use(monkeypatch, FakeAuthService())
+
+    auth_api.login(auth_api.LoginRequest(email="customer@example.com", password="correct"), Response())
+
+    assert auth_api._EMAIL_FAILED_AT is not None
+    with pytest.raises(HTTPException) as refused:
+        auth_api.request_password_reset(auth_api.PasswordResetRequest(email="customer@example.com"))
+    assert refused.value.status_code == 503
+    assert "temporarily unavailable" in refused.value.detail
+
+
+def test_successful_notice_clears_the_gate(brevo_env, monkeypatch) -> None:
+    auth_api._note_email_delivery(False)
+    captured = _capture(monkeypatch)
+    _use(monkeypatch, FakeAuthService())
+
+    auth_api.login(auth_api.LoginRequest(email="customer@example.com", password="correct"), Response())
+
+    assert len(captured) == 1
+    assert auth_api._EMAIL_FAILED_AT is None
+
+
+# --- Render detection ------------------------------------------------------
+# Render documents RENDER as always the string "true" on every service. These
+# tests pin how that flag is read and what each configuration resolves to when
+# RENDER is actually set, because a local run without RENDER looks different.
+SMTP_ENV = {
+    "SMTP_HOST": "smtp.example.com",
+    "SMTP_PORT": "587",
+    "SMTP_USERNAME": "mailer",
+    "SMTP_PASSWORD": "placeholder-password",
+    "SMTP_FROM_EMAIL": "no-reply@retailmind.example",
+}
+
+
+def _smtp_env(monkeypatch) -> None:
+    for name, value in SMTP_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_on_render_reads_only_affirmative_values(monkeypatch) -> None:
+    for value in ("true", "TRUE", "True", "1", "yes", "on"):
+        monkeypatch.setenv("RENDER", value)
+        assert account_email.on_render() is True, value
+    for value in ("", "false", "FALSE", "0", "no", "off"):
+        monkeypatch.setenv("RENDER", value)
+        assert account_email.on_render() is False, value
+    monkeypatch.delenv("RENDER")
+    assert account_email.on_render() is False
+
+
+@pytest.mark.parametrize(
+    "case,brevo_key,brevo_sender,allow_smtp,expected_provider,expected_sender_source",
+    [
+        ("brevo-and-smtp-configured", True, True, False, "brevo", "brevo"),
+        ("smtp-only", False, False, False, "none", "none"),
+        ("brevo-key-without-brevo-sender", True, False, False, "brevo", "shared"),
+        ("smtp-allowed-on-render", False, False, True, "smtp", "none"),
+    ],
+)
+def test_render_provider_matrix(
+    monkeypatch, caplog, case, brevo_key, brevo_sender, allow_smtp, expected_provider, expected_sender_source
+) -> None:
+    # INFO captures the "provider: brevo (HTTPS API)" line as well as warnings.
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("RENDER", "true")
+    _smtp_env(monkeypatch)
+    if brevo_key:
+        monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test-placeholder-key")
+    if brevo_sender:
+        monkeypatch.setenv("BREVO_SENDER_EMAIL", "no-reply@retailmind.example")
+    if allow_smtp:
+        monkeypatch.setenv("SMTP_ALLOW_ON_RENDER", "1")
+
+    status = account_email.email_status()
+
+    assert status["provider"] == expected_provider, case
+    assert status["configured"] == (expected_provider != "none"), case
+    assert status["smtp"] == (expected_provider == "smtp"), case
+    assert status["smtp_suppressed_on_render"] == (not allow_smtp), case
+    assert status["brevo_sender_source"] == expected_sender_source, case
+    assert account_email.log_email_configuration() == expected_provider, case
+
+    if case == "brevo-and-smtp-configured":
+        assert "Account email provider: brevo (HTTPS API)" in caplog.text
+        assert "SMTP settings are present but ignored because Render blocks outbound SMTP" in caplog.text
+    elif case == "smtp-only":
+        assert "Account email is NOT configured" in caplog.text
+        assert "ignored because Render blocks outbound SMTP" in caplog.text
+    elif case == "brevo-key-without-brevo-sender":
+        assert "BREVO_SENDER_EMAIL is not set" in caplog.text
+    else:
+        assert "SMTP because SMTP_ALLOW_ON_RENDER is set" in caplog.text
+
+    assert "xkeysib-test-placeholder-key" not in caplog.text
+    assert "placeholder-password" not in caplog.text
+    assert "no-reply@retailmind.example" not in caplog.text
+
+
+def test_smtp_without_render_is_not_suppressed_and_the_log_says_so(monkeypatch, caplog) -> None:
+    """Reproduces the local smoke test: RENDER unset, SMTP complete."""
+    caplog.set_level(logging.WARNING)
+    _smtp_env(monkeypatch)
+
+    status = account_email.email_status()
+    assert account_email.on_render() is False
+    assert status["provider"] == "smtp"
+    assert status["smtp_suppressed_on_render"] is False
+    assert account_email.log_email_configuration() == "smtp"
+
+    assert "not on Render" in caplog.text
+    assert "ignored because Render" not in caplog.text
+
+
+def test_render_with_brevo_sends_over_https_instead_of_smtp(monkeypatch) -> None:
+    monkeypatch.setenv("RENDER", "true")
+    _smtp_env(monkeypatch)
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test-placeholder-key")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "no-reply@retailmind.example")
+    captured = _capture(monkeypatch)
+
+    account_email.send_account_email(recipient="c@example.com", subject="s", heading="h", body="b")
+
+    assert len(captured) == 1
+    assert captured[0]["url"] == account_email.BREVO_ENDPOINT
+    assert captured[0]["headers"]["api-key"] == "xkeysib-test-placeholder-key"

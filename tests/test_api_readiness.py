@@ -40,7 +40,16 @@ def test_ready_route_is_registered() -> None:
     assert "/api/ready" in paths
 
 
+MAIL_ENV = (
+    "BREVO_API_KEY", "BREVO_SENDER_EMAIL", "BREVO_SENDER_NAME", "RESEND_API_KEY",
+    "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM_EMAIL",
+    "RENDER", "SMTP_ALLOW_ON_RENDER",
+)
+
+
 def test_readiness_returns_200_when_database_query_succeeds(monkeypatch) -> None:
+    for name in MAIL_ENV:
+        monkeypatch.delenv(name, raising=False)
     cursor = StubCursor()
     connection = StubConnection(cursor)
     monkeypatch.setattr(retailmind_api, "database_connection", lambda: connection)
@@ -54,10 +63,35 @@ def test_readiness_returns_200_when_database_query_succeeds(monkeypatch) -> None
         "service": "retailmind-python",
         "database": "reachable",
         "datasets": len(retailmind_api.DATASETS),
+        "mail": {
+            "provider": "none",
+            "configured": False,
+            "brevo": False,
+            "resend": False,
+            "smtp": False,
+            "brevo_sender_source": "none",
+            "smtp_suppressed_on_render": False,
+        },
     }
     assert response.headers["cache-control"] == "no-store"
     assert cursor.closed is True
     assert connection.closed is True
+
+
+def test_readiness_reports_mail_configuration_without_credentials(monkeypatch) -> None:
+    for name in MAIL_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test-placeholder-key")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "no-reply@retailmind.example")
+    cursor = StubCursor()
+    connection = StubConnection(cursor)
+    monkeypatch.setattr(retailmind_api, "database_connection", lambda: connection)
+
+    body = retailmind_api.readiness().body.decode()
+
+    assert json.loads(body)["mail"]["provider"] == "brevo"
+    assert "xkeysib-test-placeholder-key" not in body
+    assert "no-reply@retailmind.example" not in body
 
 
 def test_readiness_returns_503_without_leaking_connection_error(monkeypatch) -> None:

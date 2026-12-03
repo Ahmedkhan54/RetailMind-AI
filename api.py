@@ -55,6 +55,7 @@ from src.analytics.enterprise import scenario_projection
 from src.business.goals import goal_progress
 from threading import RLock
 from src.auth.api import auth_service, database_connection, require_authenticated_user, router as account_router
+from src.auth.email import email_status, log_email_configuration
 from src.auth.service import AuthenticationError, UserProfile
 from src.storage.factory import storage_from_environment, validate_storage_configuration
 from src.storage.uploads import (
@@ -103,6 +104,9 @@ if os.getenv("RENDER") and _ACTIVE_STORAGE_BACKEND != "r2" and not os.getenv("RE
         "ephemeral disk and may disappear after a restart. Set RETAIL_UPLOAD_STORAGE_BACKEND=r2 "
         "(recommended) or mount a persistent disk and set the directory variable."
     )
+# Report the mail transport once at startup. Without this line a missing or
+# host-blocked provider is only discovered when a user says no email arrived.
+log_email_configuration()
 # Fail fast: an enabled remote backend with incomplete configuration must stop
 # the process instead of silently writing to ephemeral local storage.
 validate_storage_configuration(Path(__file__).resolve().parent)
@@ -377,7 +381,14 @@ def readiness() -> JSONResponse:
             except Exception:
                 pass
     return JSONResponse(
-        content={"status": "ready", "service": "retailmind-python", "database": "reachable", "datasets": len(DATASETS)},
+        content={
+            "status": "ready",
+            "service": "retailmind-python",
+            "database": "reachable",
+            "datasets": len(DATASETS),
+            # Deployment-wide mail configuration, never an address or a key.
+            "mail": email_status(),
+        },
         headers=headers,
     )
 
