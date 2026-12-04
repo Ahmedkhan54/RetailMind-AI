@@ -113,6 +113,48 @@ log_email_configuration()
 # the process instead of silently writing to ephemeral local storage.
 validate_storage_configuration(Path(__file__).resolve().parent)
 API_TOKEN = os.environ.get("RETAILMIND_API_TOKEN")
+# Compatibility shim for opentelemetry-api >= 1.46.0.
+# FastAPI 0.162.x calls opentelemetry._logs.get_logger with positional
+# arguments (name, version, logger_provider, ...), but opentelemetry-api 1.46.0
+# made every parameter after ``name`` keyword-only.  Translate the positional
+# call so FastAPI's built-in request/exception telemetry keeps working without
+# disabling application logging or FastAPI telemetry.  This is intentionally
+# narrow: it only adapts the logger factory and leaves all providers, exporters
+# and application logging untouched.
+try:
+    import opentelemetry._logs as _otel_logs
+
+    import inspect as _inspect
+
+    _original_otel_get_logger = _otel_logs.get_logger
+    _original_params = _inspect.signature(_original_otel_get_logger).parameters
+    # opentelemetry-api renamed the version keyword between releases
+    # (``instrumenting_library_version`` -> ``version``), so pick whichever the
+    # installed version actually accepts instead of hard-coding either name.
+    _version_kw = "version" if "version" in _original_params else "instrumenting_library_version"
+
+    def _otel_get_logger_compat(
+        name,
+        version="",
+        logger_provider=None,
+        schema_url=None,
+        attributes=None,
+        **kwargs,
+    ):
+        call_kwargs = {
+            _version_kw: version,
+            "schema_url": schema_url,
+            "attributes": attributes,
+        }
+        call_kwargs.update(kwargs)
+        if "logger_provider" in _original_params:
+            call_kwargs["logger_provider"] = logger_provider
+        return _original_otel_get_logger(name, **call_kwargs)
+
+    _otel_logs.get_logger = _otel_get_logger_compat
+except Exception:  # pragma: no cover - optional telemetry dependency
+    pass
+
 app = FastAPI(title="RetailMind AI Python API", version="0.1.0")
 app.include_router(account_router)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
