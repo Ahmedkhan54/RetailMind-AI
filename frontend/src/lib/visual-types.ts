@@ -93,7 +93,13 @@ export async function fetchVisuals(url: string): Promise<VisualPayload> {
   try {
     const response = await fetch(url, { cache: "no-store", signal: controller.signal });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.detail || "Could not load visual analytics.");
+    if (!response.ok) {
+      // Carry the status so an expired session (401) can be told apart from a
+      // chart that simply failed to load.
+      const error = new Error(payload.detail || "Could not load visual analytics.") as Error & { status?: number };
+      error.status = response.status;
+      throw error;
+    }
     return payload as VisualPayload;
   } catch (reason) {
     if (reason instanceof DOMException && reason.name === "AbortError") {

@@ -486,3 +486,27 @@ def send_account_email(
         _send_with_resend(**arguments)
     else:
         _send_with_smtp(**arguments)
+
+
+def send_registration_otp(*, recipient: str, code: str, expires_minutes: int) -> None:
+    """Deliver a six-digit registration code through the configured provider.
+
+    The code is message content, never a log line: no caller may echo it and no
+    transport failure path here includes it in an exception message.
+    """
+    send_account_email(
+        recipient=recipient,
+        subject="Your RetailMind AI verification code",
+        heading="Confirm your email address",
+        body=(
+            "Enter the six-digit code below to finish creating your RetailMind AI "
+            f"account. The code expires in {expires_minutes} minutes and can be used once.\n\n"
+            "If you did not ask to create an account, you can ignore this email. No "
+            "account exists until a code is verified."
+        ),
+        details=(("Verification code", code), ("Expires in", f"{expires_minutes} minutes")),
+        security_note=(
+            "Never share this code. RetailMind AI will not ask for it by phone, chat or "
+            "any other email."
+        ),
+    )

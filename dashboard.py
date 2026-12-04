@@ -4,7 +4,7 @@ This module is the Phase 1 shell of *RetailMind AI – Intelligent Universal
 Business Analytics Platform*.  It keeps the original upload key, sidebar filter
 contracts and export labels while adding universal profiling, an automatic
 dashboard engine, a Power BI-inspired editor, an AI assistant, a verified
-chatbot, RAG document Q&A and business insights.
+chatbot and business insights.
 
 Numerical answers are always computed from the uploaded DataFrame.  The
 optional AI provider may only phrase verified facts; it never supplies the
@@ -58,7 +58,6 @@ from retailmind.ai.chat import answer_question, suggested_questions
 from retailmind.ai.insights import generate_insights
 from retailmind.ai.nlp import _find_hint, DIMENSION_SYNONYMS, METRIC_SYNONYMS
 from retailmind.ai.provider import AIProviderError, get_provider
-from retailmind.ai.rag import RAGError, RAGStore
 from retailmind.cleaning import DEFAULT_OPTIONS, CleaningReport, analyse_cleaning, apply_cleaning, cleaning_summary
 from retailmind.compat import clean_uploaded_data, parse_uploaded_dates, render_sidebar_filters
 from retailmind.config import AGGREGATIONS, APP_NAME, APP_TITLE, CHART_TYPES, MAX_UPLOAD_BYTES, PALETTES, THEME_PRESETS
@@ -1805,79 +1804,15 @@ def _render_chatbot(frame: pd.DataFrame, schema: DatasetSchema, identity: str, p
         st.rerun()
 
 
-def _render_rag(identity: str, provider) -> None:
-    st.caption(
-        "Document answers are separate from dataset calculations. Sources are cited, and the system "
-        "refuses to answer when the uploaded documents do not contain the information."
-    )
-    store: RAGStore = st.session_state.setdefault("rm_rag_store", RAGStore())
-    uploads = st.file_uploader(
-        "Upload business documents (PDF, TXT, Markdown, JSON, DOCX)",
-        type=["pdf", "txt", "md", "markdown", "json", "docx"],
-        accept_multiple_files=True,
-        key="rm_docs_uploader",
-    )
-    if st.button("Index documents", key=f"rm_index_docs_{identity}", width="stretch"):
-        if not uploads:
-            st.warning("Choose at least one document to index.")
-        else:
-            with st.spinner("Extracting and indexing documents…"):
-                for upload in uploads:
-                    try:
-                        count = store.add_document(upload.name, upload.getvalue(), provider)
-                        st.success(f"Indexed '{upload.name}' into {count} chunk(s).")
-                    except RAGError as error:
-                        st.error(f"{upload.name}: {error}")
-                    except Exception as error:
-                        logger.exception("Document indexing failed")
-                        st.error(f"{upload.name}: the document could not be indexed ({type(error).__name__}).")
-            st.session_state["rm_rag_store"] = store
-    if store.documents:
-        st.caption("Indexed documents: " + ", ".join(f"{name} ({info['chunks']} chunks)" for name, info in store.documents.items()))
-        confirm_clear = st.checkbox(
-            "I understand this removes every indexed document",
-            key=f"rm_confirm_clear_docs_{identity}",
-        )
-        if st.button(
-            "Clear knowledge base",
-            key=f"rm_clear_docs_{identity}",
-            width="stretch",
-            disabled=not confirm_clear,
-        ):
-            store.clear()
-            st.session_state["rm_rag_store"] = store
-            _flash("Cleared the knowledge base.", "success")
-            st.rerun()
-        with st.form(f"rm_rag_form_{identity}", clear_on_submit=True):
-            question = st.text_input("Ask the documents", key=f"rm_rag_question_{identity}")
-            asked = st.form_submit_button("Ask documents", width="stretch")
-        if asked and not question.strip():
-            st.warning("Enter a question about the indexed documents.")
-        elif asked:
-            with st.spinner("Retrieving relevant passages…"):
-                answer = store.answer(question.strip(), provider)
-            st.markdown(answer.text)
-            if answer.note:
-                st.caption(answer.note)
-            if answer.sources:
-                st.markdown("**Sources**")
-                for source in answer.sources:
-                    st.caption(f"- {source.label()}")
-    else:
-        st.info("No documents indexed yet. PDF support requires the optional `pypdf` package; DOCX requires `python-docx`.")
-
-
 def render_ai_panels(config, schema, frame, page_name, identity, provider) -> None:
     st.subheader("AI workspace")
     status = provider.config.public_status()
     st.caption(status["message"])
-    assistant_tab, chat_tab, rag_tab = st.tabs(["Dashboard assistant", "Business chatbot", "Knowledge documents"])
+    assistant_tab, chat_tab = st.tabs(["Dashboard assistant", "Business chatbot"])
     with assistant_tab:
         _render_assistant(config, schema, page_name, identity, provider, frame)
     with chat_tab:
         _render_chatbot(frame, schema, identity, provider)
-    with rag_tab:
-        _render_rag(identity, provider)
 
 
 # ---------------------------------------------------------------------------
@@ -1968,8 +1903,6 @@ def main() -> None:
                 "Maximum size: 25 MB. Files are processed in memory.</div>",
                 unsafe_allow_html=True,
             )
-            if "rm_rag_store" not in st.session_state:
-                st.session_state["rm_rag_store"] = RAGStore()
             return
 
         if upload.size == 0:

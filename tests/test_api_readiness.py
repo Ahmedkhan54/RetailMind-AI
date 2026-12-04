@@ -50,6 +50,7 @@ MAIL_ENV = (
 def test_readiness_returns_200_when_database_query_succeeds(monkeypatch) -> None:
     for name in MAIL_ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("RETAIL_UPLOAD_STORAGE_BACKEND", raising=False)
     cursor = StubCursor()
     connection = StubConnection(cursor)
     monkeypatch.setattr(retailmind_api, "database_connection", lambda: connection)
@@ -72,6 +73,8 @@ def test_readiness_returns_200_when_database_query_succeeds(monkeypatch) -> None
             "brevo_sender_source": "none",
             "smtp_suppressed_on_render": False,
         },
+        # The upload backend and whether it survives a restart: no path is shown.
+        "upload_storage": {"backend": "filesystem", "durable": False},
     }
     assert response.headers["cache-control"] == "no-store"
     assert cursor.closed is True
@@ -126,3 +129,15 @@ def test_readiness_closes_connection_when_query_fails(monkeypatch) -> None:
     assert response.status_code == 503
     assert cursor.closed is True
     assert connection.closed is True
+
+
+def test_upload_storage_status_reports_durability(monkeypatch) -> None:
+    """The readiness probe must not claim ephemeral disk storage is durable."""
+    monkeypatch.setenv("RETAIL_UPLOAD_STORAGE_BACKEND", "r2")
+    assert retailmind_api.storage_status() == {"backend": "r2", "durable": True}
+
+    monkeypatch.setenv("RETAIL_UPLOAD_STORAGE_BACKEND", "filesystem")
+    assert retailmind_api.storage_status() == {"backend": "filesystem", "durable": False}
+
+    monkeypatch.setenv("RETAIL_UPLOAD_STORAGE_BACKEND", "nonsense")
+    assert retailmind_api.storage_status() == {"backend": "invalid", "durable": False}

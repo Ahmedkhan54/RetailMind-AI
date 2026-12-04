@@ -43,6 +43,21 @@ def validate_storage_configuration(project_root: str | Path | None = None) -> st
     return backend
 
 
+def storage_status() -> dict[str, object]:
+    """Report the active backend and whether it survives a restart.
+
+    Only the backend name and a boolean are returned: no directory, bucket, key
+    or credential ever leaves the process, so this is safe on a readiness probe.
+    The filesystem backend is **not** durable on a platform with an ephemeral
+    disk (Render), which is why it is reported explicitly instead of assumed.
+    """
+    try:
+        backend = storage_backend()
+    except StorageConfigurationError:
+        return {"backend": "invalid", "durable": False}
+    return {"backend": backend, "durable": backend == R2_BACKEND}
+
+
 def storage_from_environment(project_root: str | Path) -> UploadStorage | R2UploadStorage:
     """Build the configured backend without ever falling back to disk in R2 mode."""
     backend = storage_backend()

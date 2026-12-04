@@ -10,6 +10,7 @@ import urllib.error
 
 import pytest
 from fastapi import HTTPException, Response
+from starlette.requests import Request
 
 from src.auth import api as auth_api
 from src.auth import email as account_email
@@ -71,6 +72,15 @@ class FakeAction:
     user = FakeUser()
 
 
+@dataclass(frozen=True)
+class FakeChallenge:
+    email: str = FakeUser.email
+    full_name: str = FakeUser.full_name
+    code: str | None = "482913"
+    existing_account: bool = False
+    expires_at: object = None
+
+
 class FakeAuthService:
     """Records audits and preserves the real route contracts."""
 
@@ -82,6 +92,7 @@ class FakeAuthService:
         self.issued: list[str] = []
         self.password_changes = 0
         self.deletions = 0
+        self.discarded: list[str] = []
 
     def record_activity(self, user_id, event: str, status: str = "success") -> None:
         self.events.append(event)
@@ -100,6 +111,30 @@ class FakeAuthService:
     def register(self, full_name: str, email: str, phone, password: str) -> FakeUser:
         self.events.append("account_registered")
         return FakeUser(full_name=full_name, email=email.strip().casefold())
+
+    def start_registration_otp(self, full_name: str, email: str, phone, password: str) -> FakeChallenge:
+        """A pending registration: no account row, only a hashed code."""
+        self.events.append("registration_code_issued")
+        return FakeChallenge(full_name=full_name, email=email.strip().casefold())
+
+    def discard_registration_otp(self, email: str) -> None:
+        self.discarded.append(email)
+
+    def begin_registration_otp_resend(self, email: str) -> FakeChallenge:
+        self.events.append("registration_code_issued")
+        return FakeChallenge(full_name=FakeUser.full_name, email=email.strip().casefold())
+
+    def confirm_registration_otp_resend(self, attempt) -> bool:
+        return True
+
+    def abort_registration_otp_resend(self, attempt) -> bool:
+        return True
+
+    def consume_registration_send_budget(self, buckets):
+        return True, 0
+
+    def purge_expired_registration_otp_challenges(self) -> int:
+        return 0
 
     def login(self, email: str, password: str) -> FakeUser:
         if password == "wrong":
@@ -173,56 +208,75 @@ def _use(monkeypatch, service: FakeAuthService) -> FakeAuthService:
     return service
 
 
-def test_registration_sends_welcome_and_verification(brevo_env, monkeypatch) -> None:
+def _http_request() -> Request:
+    """Minimal ASGI request for the routes that charge the per-IP budget."""
+    return Request({
+        "type": "http", "method": "POST", "path": "/api/auth/register",
+        "headers": [], "query_string": b"", "client": ("203.0.113.9", 54321),
+        "server": ("testserver", 80), "scheme": "http", "http_version": "1.1",
+    })
+
+
+def test_registration_sends_the_verification_code_only(brevo_env, monkeypatch) -> None:
+    """The code email replaces the old welcome+link pair: no account exists yet."""
     captured = _capture(monkeypatch)
-    _use(monkeypatch, FakeAuthService())
+    service = _use(monkeypatch, FakeAuthService())
 
     result = auth_api.register(
         auth_api.RegistrationRequest(full_name="QA Customer", email="customer@example.com", password="a-long-password-1"),
-        Response(),
+        _http_request(),
     )
 
-    assert result["email_confirmation_sent"] is True
-    assert len(captured) == 2
-    welcome, verification = captured
-    assert welcome["body"]["subject"] == "Welcome to RetailMind AI"
-    assert "created successfully" in welcome["body"]["textContent"]
-    assert "Date and time" not in welcome["body"]["textContent"]
-    assert verification["body"]["subject"] == "Confirm your RetailMind AI account"
-    assert "action=email-verification&token=verification-token-value" in verification["body"]["textContent"]
-    assert "Confirm email" in verification["body"]["textContent"]
+    assert result["verification_required"] is True
+    assert "user" not in result
+    assert service.events == ["registration_code_issued"]
+    assert service.discarded == []
+    assert len(captured) == 1
+    body = captured[0]["body"]
+    assert body["subject"] == "Your RetailMind AI verification code"
+    assert "482913" in body["textContent"]
+    assert "5 minutes" in body["textContent"]
+    assert "Welcome" not in body["subject"]
+    assert body["to"] == [{"email": "customer@example.com"}]
 
 
-def test_registration_welcome_has_no_fake_action_link(brevo_env, monkeypatch) -> None:
+def test_registration_code_email_is_branded_and_carries_no_token_link(brevo_env, monkeypatch) -> None:
     captured = _capture(monkeypatch)
     _use(monkeypatch, FakeAuthService())
 
     auth_api.register(
         auth_api.RegistrationRequest(full_name="QA Customer", email="customer@example.com", password="a-long-password-1"),
-        Response(),
+        _http_request(),
     )
 
-    welcome_html = captured[0]["body"]["htmlContent"]
-    assert "Welcome to RetailMind AI, QA Customer" in welcome_html
-    assert "color:#1e5233" in welcome_html  # RetailMind green heading
-    assert "Confirm email" not in welcome_html
+    html = captured[0]["body"]["htmlContent"]
+    assert "482913" in html
+    assert "color:#1e5233" in html  # RetailMind green heading
+    assert "Confirm your email address" in html
+    assert "action=email-verification" not in html
+    assert "token=" not in html
+    assert "Welcome to RetailMind AI, QA Customer" not in html
 
 
-def test_registration_survives_provider_failure(monkeypatch) -> None:
+def test_registration_discards_the_code_when_delivery_fails(monkeypatch) -> None:
     for name, value in BREVO_ENV.items():
         monkeypatch.setenv(name, value)
-    _use(monkeypatch, FakeAuthService())
+    service = _use(monkeypatch, FakeAuthService())
     monkeypatch.setattr(
         account_email.urllib.request, "urlopen", lambda request, timeout=None: (_ for _ in ()).throw(_http_error(500))
     )
 
-    result = auth_api.register(
-        auth_api.RegistrationRequest(full_name="QA Customer", email="customer@example.com", password="a-long-password-1"),
-        Response(),
-    )
+    with pytest.raises(HTTPException) as error:
+        auth_api.register(
+            auth_api.RegistrationRequest(full_name="QA Customer", email="customer@example.com", password="a-long-password-1"),
+            _http_request(),
+        )
 
-    assert result["email_confirmation_sent"] is False
-    assert result["user"]["email"] == "customer@example.com"
+    assert error.value.status_code == 503
+    assert "could not send" in error.value.detail
+    # No account was created, and the unsent code is gone so a retry is immediate.
+    assert "account_registered" not in service.events
+    assert service.discarded == ["customer@example.com"]
 
 
 def test_successful_login_sends_sign_in_notification(brevo_env, monkeypatch) -> None:

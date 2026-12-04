@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from dataclasses import asdict
 from datetime import date, datetime, timezone
+import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -13,16 +15,27 @@ from typing import Any, Literal
 
 import mysql.connector
 from mysql.connector.pooling import MySQLConnectionPool
-from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from .service import AuthService, AuthenticationError, UserProfile
+from .service import AuthService, AuthenticationError, UserProfile, normalise_email
 from .email import (
     DEFAULT_SECURITY_NOTE,
     EmailDeliveryError,
     email_delivery_configured,
     send_account_email,
+    send_registration_otp,
     smtp_suppressed_by_host,
+)
+from .otp import (
+    EXISTING_ACCOUNT_NOTICE_COOLDOWN_SECONDS,
+    EXISTING_ACCOUNT_NOTICE_LIMIT,
+    OTP_GLOBAL_HOURLY_LIMIT,
+    OTP_GLOBAL_WINDOW_SECONDS,
+    OTP_IP_HOURLY_LIMIT,
+    OTP_IP_WINDOW_SECONDS,
+    OTP_RESEND_COOLDOWN_SECONDS,
+    OTP_TTL_SECONDS,
 )
 from src.storage import UploadStorageError, UploadStorageUnavailable, storage_from_environment
 
@@ -269,6 +282,15 @@ class RegistrationRequest(BaseModel):
     password: str = Field(min_length=12, max_length=1024)
 
 
+class RegistrationVerifyRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    otp: str = Field(min_length=6, max_length=6)
+
+
+class RegistrationEmailRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
 class ProfileUpdate(BaseModel):
     full_name: str = Field(min_length=1, max_length=150)
     email: str = Field(min_length=3, max_length=254)
@@ -345,8 +367,13 @@ def _note_email_delivery(delivered: bool) -> None:
     _EMAIL_FAILED_AT = None if delivered else time.monotonic()
 
 
-def _require_account_email() -> None:
-    """Refuse to promise an email this deployment cannot currently send."""
+def _require_mail_transport() -> None:
+    """Refuse to promise an email this deployment cannot currently send.
+
+    Only the transport is checked: the registration code message carries no
+    link, so it must not depend on ``FRONTEND_URL`` (`_require_account_email`
+    adds that requirement for the link-bearing reset and verification mails).
+    """
     if not email_delivery_configured():
         blocked_smtp = (
             " The SMTP settings on this service are ignored because Render blocks outbound "
@@ -363,6 +390,16 @@ def _require_account_email() -> None:
                 "fallback, on the API service." + blocked_smtp
             ),
         )
+    if _EMAIL_FAILED_AT is not None and (time.monotonic() - _EMAIL_FAILED_AT) < _EMAIL_RETRY_SECONDS:
+        raise HTTPException(
+            status_code=503,
+            detail="Account email delivery is temporarily unavailable. Please try again in a minute.",
+        )
+
+
+def _require_account_email() -> None:
+    """Transport plus a public frontend origin, for link-bearing emails."""
+    _require_mail_transport()
     try:
         _public_frontend_url("/login", "configuration-check")
     except AuthenticationError:
@@ -373,11 +410,99 @@ def _require_account_email() -> None:
                 "frontend origin, for example the deployed Netlify site."
             ),
         ) from None
-    if _EMAIL_FAILED_AT is not None and (time.monotonic() - _EMAIL_FAILED_AT) < _EMAIL_RETRY_SECONDS:
+
+
+# --- registration abuse limits ---------------------------------------------
+# The per-address cap inside the challenge table protects one mailbox; these
+# counters protect the deployment's mail quota from one caller. All of them are
+# charged in MySQL, so they survive a restart and are shared by every worker.
+
+def _positive_int_env(name: str, default: int, *, maximum: int) -> int:
+    try:
+        value = int((os.getenv(name) or "").strip() or default)
+    except ValueError:
+        return default
+    return max(1, min(value, maximum))
+
+
+def _otp_send_limits() -> tuple[int, int]:
+    """(per-IP hourly limit, deployment-wide hourly limit)."""
+    return (
+        _positive_int_env("RETAILMIND_OTP_IP_HOURLY_LIMIT", OTP_IP_HOURLY_LIMIT, maximum=1_000),
+        _positive_int_env("RETAILMIND_OTP_GLOBAL_HOURLY_LIMIT", OTP_GLOBAL_HOURLY_LIMIT, maximum=50_000),
+    )
+
+
+def _client_ip(request: Request | None) -> str:
+    """The bucket key for one caller, or ``unknown``.
+
+    The same-origin proxy sets ``x-retailmind-client-ip`` from the platform's
+    edge header; anything that is not a single valid IP (a chain, a hostname, an
+    injection attempt) collapses to the shared ``unknown`` bucket, so it can
+    never be used to mint unlimited buckets.
+    """
+    if request is None:
+        return "unknown"
+    candidate = (request.headers.get("x-retailmind-client-ip") or "").strip()
+    if not candidate:
+        candidate = getattr(getattr(request, "client", None), "host", "") or ""
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return "unknown"
+
+
+def _notice_bucket(email: str) -> str:
+    """A bounded key for one address's notice cooldown (no address is stored)."""
+    digest = hashlib.sha256(normalise_email(email).encode("utf-8")).hexdigest()[:32]
+    return f"notice:{digest}"
+
+
+def _consume_registration_budget(service: AuthService, request: Request | None) -> None:
+    """Charge per-IP and deployment-wide budget, or answer 429.
+
+    The answer is keyed on the caller, never on the address, so it cannot be
+    used to tell a registered address from an unknown one.
+    """
+    ip_limit, global_limit = _otp_send_limits()
+    buckets = [
+        (f"ip:{_client_ip(request)}", ip_limit, OTP_IP_WINDOW_SECONDS),
+        ("global:registration-otp", global_limit, OTP_GLOBAL_WINDOW_SECONDS),
+    ]
+    allowed, retry_after = service.consume_registration_send_budget(buckets)
+    if not allowed:
         raise HTTPException(
-            status_code=503,
-            detail="Account email delivery is temporarily unavailable. Please try again in a minute.",
+            status_code=429,
+            detail="Too many registration attempts from this address. Please try again later.",
+            headers={"Retry-After": str(max(1, int(retry_after)))},
         )
+
+
+_PURGE_INTERVAL_SECONDS = 60 * 60
+_LAST_PURGE_AT: float | None = None
+_PURGE_LOCK = Lock()
+
+
+def _maybe_purge_expired_challenges(service: AuthService) -> None:
+    """Best-effort retention sweep, at most once per process per hour.
+
+    Render's free plan has no cron, so a bounded sweep rides along with a real
+    registration instead of requiring a scheduler. It never raises: cleanup can
+    never fail a user's request.
+    """
+    global _LAST_PURGE_AT
+    now = time.monotonic()
+    with _PURGE_LOCK:
+        if _LAST_PURGE_AT is not None and (now - _LAST_PURGE_AT) < _PURGE_INTERVAL_SECONDS:
+            return
+        _LAST_PURGE_AT = now
+    try:
+        removed = service.purge_expired_registration_otp_challenges()
+    except Exception:
+        logger.warning("Expired registration challenge cleanup did not run")
+        return
+    if removed:
+        logger.info("Removed %s expired registration challenges", removed)
 
 
 def _deliver_account_action(action, *, purpose: str) -> bool:
@@ -538,45 +663,156 @@ def login(payload: LoginRequest, response: Response) -> dict:
     return {"user": _safe_profile(user), "role": service.get_current_role(user.id)}
 
 
-@router.post("/auth/register", status_code=201)
-def register(payload: RegistrationRequest, response: Response) -> dict:
+def _notify_existing_account(service: AuthService, challenge) -> None:
+    """Tell a mailbox owner that an account already exists, at most once a window.
+
+    Without the cooldown an unauthenticated caller could make this endpoint send
+    unlimited mail to a known address. The response is identical either way, so
+    the cooldown cannot be used to detect whether an account exists.
+    """
+    try:
+        allowed, _ = service.consume_registration_send_budget(
+            [(_notice_bucket(challenge.email), EXISTING_ACCOUNT_NOTICE_LIMIT, EXISTING_ACCOUNT_NOTICE_COOLDOWN_SECONDS)]
+        )
+    except Exception:
+        logger.warning("Existing-account notice was not sent: the notice limit could not be checked")
+        return
+    if not allowed:
+        return
+    _send_notice(
+        recipient=challenge.email,
+        subject="You already have a RetailMind AI account",
+        heading="This email already has an account",
+        body=(
+            "Someone tried to create a new RetailMind AI account with this email "
+            "address. Sign in with your existing password, or use the forgot-password "
+            "link if you need to reset it. No new account was created."
+        ),
+        security_note=(
+            "If this was not you, no action is needed and your account is unchanged."
+        ),
+    )
+
+
+@router.post("/auth/register", status_code=202)
+def register(payload: RegistrationRequest, request: Request) -> dict:
+    """Start an email-verified registration; no account exists yet.
+
+    Nothing is written to ``users`` and no session cookie is issued here. The
+    account is created only by ``/auth/register/verify`` when the emailed code
+    is confirmed, so an unverified address can never hold a session.
+    """
+    _require_mail_transport()
+    service = auth_service()
+    _consume_registration_budget(service, request)
+    try:
+        challenge = service.start_registration_otp(
+            payload.full_name, payload.email, payload.phone, payload.password,
+        )
+    except AuthenticationError as error:
+        _raise_auth_error(error)
+    if challenge.existing_account:
+        # Enumeration-safe: the response is identical, and only the mailbox owner
+        # is told an account already exists (rate-limited separately).
+        _notify_existing_account(service, challenge)
+    elif challenge.code:
+        try:
+            send_registration_otp(
+                recipient=challenge.email,
+                code=challenge.code,
+                expires_minutes=OTP_TTL_SECONDS // 60,
+            )
+        except EmailDeliveryError as error:
+            # No account exists yet, so discard the challenge: the user can retry
+            # immediately instead of waiting out a cooldown for a code never sent.
+            service.discard_registration_otp(challenge.email)
+            _note_email_delivery(False)
+            raise HTTPException(
+                status_code=503,
+                detail="We could not send the verification email. Try again in a moment.",
+            ) from error
+        _note_email_delivery(True)
+    _maybe_purge_expired_challenges(service)
+    return {
+        "verification_required": True,
+        "message": "Check your email for a six-digit verification code. It expires in 5 minutes.",
+        "expires_in_seconds": OTP_TTL_SECONDS,
+        "resend_after_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+    }
+
+
+@router.post("/auth/register/verify", status_code=201)
+def verify_registration(payload: RegistrationVerifyRequest, response: Response) -> dict:
+    """Verify the emailed code, then create the account and its first session."""
     service = auth_service()
     try:
-        user = service.register(payload.full_name, payload.email, payload.phone, payload.password)
+        user = service.verify_registration_otp(payload.email, payload.otp)
         session = service.create_user_session(user.id, SESSION_LIFETIME_SECONDS)
     except AuthenticationError as error:
         _raise_auth_error(error)
     _set_session_cookie(response, session.id, session.secret)
-    # This is deliberately registration-only: normal sign-in never sends a welcome
-    # email. Both messages are best effort; the account and its session already
-    # exist, so a token-store or provider failure must not turn a successful
-    # registration into a 500 that leaves the client without a session.
     _send_notice(
         recipient=user.email,
         user_id=user.id,
         subject="Welcome to RetailMind AI",
         heading=f"Welcome to RetailMind AI, {user.full_name}",
         body=(
-            "Your RetailMind AI account was created successfully. You can now upload "
-            "data and open your dashboards.\n\n"
-            "A separate email contains a link to confirm this address, which keeps "
-            "account recovery and security notices working."
+            "Your email address is confirmed and your RetailMind AI account is ready. "
+            "You can now upload data and open your dashboards."
         ),
-        details=(("Account", user.email), ("Created", _format_utc())),
+        details=(("Account", user.email), ("Confirmed", _format_utc())),
         security_note=(
             "Keep your password private. RetailMind AI never asks for it by email."
         ),
     )
+    return {"user": _safe_profile(user), "role": service.get_current_role(user.id)}
+
+
+@router.post("/auth/register/resend", status_code=202)
+def resend_registration_code(payload: RegistrationEmailRequest, request: Request) -> dict:
+    """Replace a pending code, subject to the cooldown and hourly cap.
+
+    The replacement is stored only after the provider accepts it, so a failed
+    resend leaves the code already in the user's inbox valid.
+    """
+    _require_mail_transport()
+    service = auth_service()
+    _consume_registration_budget(service, request)
     try:
-        action = service.issue_account_action_token(user.email, "email_verification", min_interval_seconds=0)
-        email_sent = _deliver_account_action(action, purpose="email_verification")
-    except AuthenticationError:
-        logger.warning(
-            "Registration succeeded but the verification email could not be issued; "
-            "check the account_action_tokens table and SMTP configuration.",
-        )
-        email_sent = False
-    return {"user": _safe_profile(user), "role": service.get_current_role(user.id), "email_confirmation_sent": email_sent}
+        attempt = service.begin_registration_otp_resend(payload.email)
+    except AuthenticationError as error:
+        _raise_auth_error(error)
+    if attempt.code:
+        try:
+            send_registration_otp(
+                recipient=attempt.email,
+                code=attempt.code,
+                expires_minutes=OTP_TTL_SECONDS // 60,
+            )
+        except EmailDeliveryError as error:
+            # Give the cooldown and hourly unit back; the previous code was never
+            # replaced, so the user can keep using it (or retry immediately).
+            service.abort_registration_otp_resend(attempt)
+            _note_email_delivery(False)
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "We could not send a new code. Your existing code is still valid "
+                    "until it expires. Try again in a moment."
+                ),
+            ) from error
+        service.confirm_registration_otp_resend(attempt)
+        _note_email_delivery(True)
+        _maybe_purge_expired_challenges(service)
+    # Identical wording whether or not a pending registration exists.
+    return {
+        "message": "If that registration is still pending, a new code is on its way.",
+        "expires_in_seconds": OTP_TTL_SECONDS,
+        "resend_after_seconds": (
+            OTP_RESEND_COOLDOWN_SECONDS if attempt.code
+            else max(attempt.retry_after_seconds, OTP_RESEND_COOLDOWN_SECONDS)
+        ),
+    }
 
 
 @router.post("/auth/password-reset/request")

@@ -643,9 +643,19 @@ button[aria-label="Next.js Devtools"],
 .panel-header {
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+
+/* A long dataset filename or badge must never push a panel header past the
+   card edge on a narrow screen. Only the leading content column grows: an
+   actions block must keep its intrinsic width so `space-between` still pins it
+   to the right edge on desktop. */
+.panel-header > div:first-child {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .panel-title {
@@ -660,6 +670,7 @@ button[aria-label="Next.js Devtools"],
   color: #8aaa9a;
   font-size: 11px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .status-badge {
@@ -2608,199 +2619,70 @@ button[aria-label="Next.js Devtools"],
   transition: width 180ms ease;
 }
 
-/* === RAG === */
-.rag-layout {
+/* === REGISTRATION OTP === */
+.otp-step {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(260px, .8fr);
-  align-items: start;
-  gap: 14px;
+  gap: 16px;
 }
 
-.rag-chat-card [data-slot="card-content"], .rag-documents-card [data-slot="card-content"] {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.rag-question-form, .rag-upload-form {
-  display: flex;
-  flex-direction: column;
+.otp-inputs {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 8px;
 }
 
-.rag-question-form label, .rag-upload-form label, .save-report-form label {
+.otp-input {
+  width: 100%;
+  height: 52px;
+  border: 1px solid #c8d8cd;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1e5233;
+  font-size: 22px;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.02em;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.otp-input:focus-visible {
+  border-color: #2d7a52;
+  box-shadow: 0 0 0 3px rgba(45, 122, 82, 0.18);
+  outline: none;
+}
+
+.otp-input:disabled {
+  opacity: 0.6;
+}
+
+.otp-meta {
+  margin: -4px 0 0;
   color: #6b7d72;
   font-size: 12px;
-  font-weight: 600;
 }
 
-.rag-question-form textarea {
-  width: 100%;
-  min-height: 78px;
-  resize: vertical;
-  border: 1px solid #c8e6c9;
-  border-radius: 8px;
-  background: #f5f9f4;
-  padding: 10px;
-  color: #475467;
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.rag-question-form textarea:focus-visible {
-  outline: 2px solid #1e5233;
-  outline-offset: 1px;
-}
-
-.rag-question-footer {
+.otp-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  color: #8aaa9a;
-  font-size: 11px;
 }
 
-.rag-question-footer button, .rag-upload-form button {
-  font-size: 12px;
-  background: #1e5233;
-  color: #fff;
+.otp-actions .forgot-password-link:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
-.rag-upload-form {
-  border: 1px dashed #81c784;
-  border-radius: 9px;
-  background: #f5f9f4;
-  padding: 12px;
-}
+@media (max-width: 420px) {
+  .otp-inputs {
+    gap: 6px;
+  }
 
-.rag-upload-form input {
-  max-width: 100%;
-  color: #758195;
-  font-size: 12px;
-}
-
-.rag-document-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.rag-document-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-bottom: 1px solid #e8f3ed;
-  padding: 9px 0;
-}
-
-.rag-document-row > div {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.rag-document-row strong {
-  overflow: hidden;
-  color: #475467;
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rag-document-row span:not(.file-type-icon) {
-  color: #8aaa9a;
-  font-size: 11px;
-}
-
-.rag-document-row button {
-  font-size: 11px;
-}
-
-.rag-storage-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin: 0;
-  border-top: 1px solid #e8f3ed;
-  padding-top: 10px;
-  color: #8490a0;
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.rag-storage-note svg {
-  width: 13px;
-  height: 13px;
-  flex: 0 0 auto;
-  color: #2d7a52;
-}
-
-.rag-answer {
-  border: 1px solid #c8e6c9;
-  border-radius: 9px;
-  background: #f5f9f4;
-  padding: 12px;
-}
-
-.rag-answer-heading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: #475467;
-  font-size: 12px;
-}
-
-.rag-answer > p {
-  margin: 9px 0 5px;
-  color: #536176;
-  font-size: 11px;
-  line-height: 1.6;
-}
-
-.rag-answer > small {
-  color: #8aaa9a;
-  font-size: 11px;
-}
-
-.rag-sources {
-  margin-top: 13px;
-  border-top: 1px solid #c8e6c9;
-  padding-top: 10px;
-}
-
-.rag-sources h3 {
-  margin: 0 0 7px;
-  color: #6b7d72;
-  font-size: 12px;
-}
-
-.rag-sources article {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 4px 10px;
-  border-bottom: 1px solid #e8f3ed;
-  padding: 8px 0;
-}
-
-.rag-sources article strong {
-  color: #475467;
-  font-size: 11px;
-}
-
-.rag-sources article span {
-  color: #8aaa9a;
-  font-size: 11px;
-}
-
-.rag-sources article p {
-  flex-basis: 100%;
-  margin: 0;
-  color: #7c8797;
-  font-size: 11px;
-  line-height: 1.5;
+  .otp-input {
+    height: 46px;
+    font-size: 19px;
+  }
 }
 
 /* === PROFILE === */
@@ -2955,12 +2837,14 @@ button[aria-label="Next.js Devtools"],
 
 .report-builder-fields {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 10px;
 }
 
-.report-builder-fields .goal-field {
-  min-width: 150px;
+.report-builder-fields > .goal-field {
+  min-width: 0;
+  flex: 1 1 150px;
 }
 
 .report-builder-fields button {
@@ -3376,6 +3260,10 @@ button[aria-label="Next.js Devtools"],
    ============================================================ */
 
 .visual-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+
+/* Tab captions are sentences, not single words: they must wrap inside their
+   own tile instead of widening the grid on a narrow screen. */
+.visual-tab strong, .visual-tab span { max-width: 100%; overflow-wrap: anywhere; }
 .visual-tab { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; border: 1px solid #d4e2d8; border-radius: 10px; background: #ffffff; padding: 10px 12px; text-align: left; cursor: pointer; transition: border-color 160ms ease, box-shadow 160ms ease; }
 .visual-tab strong { color: #24352c; font-size: 12px; }
 .visual-tab span { color: #6b7d72; font-size: 10px; line-height: 1.4; }
@@ -3434,6 +3322,90 @@ button[aria-label="Next.js Devtools"],
 .insight-tile p { margin: 0; color: #475467; font-size: 14px; line-height: 1.6; }
 .auth-loading-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; }
 .auth-loading small { color: #8aaa9a; font-size: 12px; }
+
+/* === SESSION BOOTSTRAP (skeleton + wake-up notice) ===
+   The workspace shell paints immediately with these placeholders while the
+   session is confirmed, so a sleeping analytics instance never shows a blank
+   full-screen message. */
+.session-gate { display: grid; gap: 14px; }
+
+.session-skeleton { display: grid; gap: 16px; }
+
+.skeleton-heading { display: grid; max-width: 520px; gap: 8px; }
+
+.skeleton-line {
+  display: block;
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #e9f2ec 20%, #f5faf6 40%, #e9f2ec 60%);
+  background-size: 200% 100%;
+  animation: loading-shimmer 1.7s ease-in-out infinite;
+}
+
+.skeleton-line-xs { width: 34%; height: 9px; }
+.skeleton-line-sm { width: 52%; }
+.skeleton-line-md { width: 78%; }
+.skeleton-line-lg { width: 62%; height: 26px; border-radius: 8px; }
+
+.skeleton-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+
+.skeleton-card {
+  display: grid;
+  min-height: 108px;
+  align-content: start;
+  gap: 10px;
+  border: 1px solid #d9e9dd;
+  border-radius: 12px;
+  background: #fff;
+  padding: 16px;
+}
+
+.skeleton-panels { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 12px; }
+
+.skeleton-panel {
+  min-height: 260px;
+  border: 1px solid #d9e9dd;
+  border-radius: 12px;
+  background: linear-gradient(90deg, #f0f5f2 20%, #f7fbf8 40%, #f0f5f2 60%);
+  background-size: 200% 100%;
+  animation: loading-shimmer 1.7s ease-in-out infinite;
+}
+
+.session-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid #cfe3d6;
+  border-radius: 12px;
+  background: #fff;
+  padding: 12px 16px;
+  color: #2c4a3a;
+  font-size: 12px;
+}
+
+.session-notice strong { display: block; font-size: 13px; }
+.session-notice p { margin: 2px 0 0; color: #5c7568; line-height: 1.5; }
+.session-notice > svg { width: 18px; height: 18px; flex: 0 0 auto; color: #2d7a52; }
+.session-notice-error { border-color: #e7cccc; background: #fff8f8; color: #7d3f42; }
+.session-notice-error > svg { color: #ad4247; }
+.session-notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-left: auto; }
+.session-notice-actions a { color: #1e5233; font-weight: 600; }
+
+.session-notice-spinner {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border: 2px solid #cfe3d6;
+  border-top-color: #2d7a52;
+  border-radius: 50%;
+  animation: session-spin .8s linear infinite;
+}
+
+@keyframes session-spin { to { transform: rotate(360deg); } }
+
+.profile-avatar-loading { background: #e3efe7; }
+.profile-button-loading { cursor: default; }
 .upload-message { margin: 9px 0 0; color: #52685c; font-size: 12px; line-height: 1.5; }
 .upload-message-error { color: #ad4247; }
 
@@ -3467,6 +3439,18 @@ html, body { max-width: 100%; }
 }
 
 @media (max-width: 1024px) {
+  /* Touch targets: a 24-32 px control is a mis-tap on a tablet or phone.
+     The hit area grows; typography and spacing stay compact. */
+  .workspace-content button,
+  .workspace-content [data-slot="button"],
+  .workspace-content select,
+  .workspace-content [data-slot="input"] { min-height: 36px; }
+  .topbar button,
+  .topbar a,
+  .topbar [data-slot="button"] { min-height: 40px; }
+  .topbar .topbar-icon-button,
+  .topbar .mobile-menu { min-width: 40px; }
+  .mobile-sheet [data-slot="sheet-close"] { width: 40px; height: 40px; }
   .app-sidebar { display: none; }
   .mobile-menu { display: inline-flex; }
   .topbar { height: 58px; flex-basis: 58px; padding: 0 16px; gap: 10px; }
@@ -3486,6 +3470,8 @@ html, body { max-width: 100%; }
   }
   .mobile-sheet [data-slot="sheet-close"] { background: rgba(255, 255, 255, 0.1); color: #effff4; }
   .mobile-sheet .sidebar-inner { width: 100%; }
+  /* Drawer rows are touch targets on every tablet and phone width. */
+  .mobile-sheet .navigation-link { min-height: 44px; }
   /* Login: the story panel is decorative, so a narrow screen shows only the form. */
   .login-page { grid-template-columns: minmax(0, 1fr); }
   .login-story { display: none; }
@@ -3494,6 +3480,11 @@ html, body { max-width: 100%; }
 }
 
 @media (max-width: 900px) {
+  .visual-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .owner-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .skeleton-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .skeleton-panels { grid-template-columns: minmax(0, 1fr); }
+  .session-notice-actions { margin-left: 0; width: 100%; }
   .global-search { width: 150px; }
   .profile-name { display: none; }
   .page-heading-row { align-items: flex-start; flex-direction: column; gap: 12px; }
@@ -3537,6 +3528,16 @@ html, body { max-width: 100%; }
 }
 
 @media (max-width: 600px) {
+  /* Inline text links keep their type size but get a comfortable hit area. */
+  .workspace-content a.report-detail-link,
+  .workspace-content a.panel-link,
+  .workspace-content a.text-action,
+  .workspace-content .exec-inline-link,
+  .workspace-content .exec-aside-link { display: inline-flex; align-items: center; min-height: 28px; }
+  .report-builder-fields > .goal-field,
+  .report-builder-fields > button { flex: 1 1 100%; }
+  .owner-summary { gap: 8px; }
+  .owner-summary > div { padding: 9px; }
   .metric-grid,
   .metric-grid.metric-grid-three { grid-template-columns: minmax(0, 1fr); }
   .info-grid-three { grid-template-columns: minmax(0, 1fr); }
@@ -3561,6 +3562,7 @@ html, body { max-width: 100%; }
 }
 
 @media (max-width: 480px) {
+  .visual-tabs { grid-template-columns: minmax(0, 1fr); }
   .workspace-content { padding: 12px 10px 12px; }
   .login-panel { padding: 20px 14px; }
   .login-card [data-slot="card-content"] { padding: 20px !important; }
@@ -3595,6 +3597,7 @@ html, body { max-width: 100%; }
 }
 
 @media (max-width: 360px) {
+  .owner-summary { grid-template-columns: minmax(0, 1fr); }
   .workspace-content { padding: 10px 8px 10px; }
   .topbar { gap: 6px; }
   .topbar-actions { gap: 6px; }
@@ -3613,5 +3616,11 @@ html, body { max-width: 100%; }
   .india-map-state,
   .india-map-bubble {
     transition: none !important;
+  }
+
+  .skeleton-line,
+  .skeleton-panel,
+  .session-notice-spinner {
+    animation: none !important;
   }
 }

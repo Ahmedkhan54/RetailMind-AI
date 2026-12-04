@@ -14,8 +14,24 @@ from uuid import UUID, uuid4
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 
+from . import otp as otp_policy
+
 logger = logging.getLogger(__name__)
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+_WARNED_LIMITS_UNAVAILABLE = False
+
+
+def _warn_limits_unavailable() -> None:
+    """One warning per process when the durable limit table cannot be used."""
+    global _WARNED_LIMITS_UNAVAILABLE
+    if _WARNED_LIMITS_UNAVAILABLE:
+        return
+    _WARNED_LIMITS_UNAVAILABLE = True
+    logger.warning(
+        "Registration send limits are unavailable (the registration_send_limits table "
+        "could not be read). Registration continues, but only the per-address hourly "
+        "cap is enforced until the table exists."
+    )
 PASSWORD_HASHER = PasswordHasher()  # argon2-cffi defaults use Argon2id.
 OWNER_ADMIN_ROLE = "owner_admin"
 USER_ROLE = "user"
@@ -28,7 +44,8 @@ SAFE_AUDIT_EVENTS = frozenset({
     "owner_admin_dashboard_accessed", "owner_admin_assigned",
     "password_reset_requested", "password_reset_completed", "email_verification_requested",
     "email_verified", "account_email_sent", "account_email_failed",
-    "account_deleted",
+    "account_deleted", "registration_otp_requested", "registration_otp_verified",
+    "registration_otp_locked",
 })
 _PROFILE_FIELDS = (
     "id", "email", "full_name", "phone", "account_status", "session_version",
@@ -88,6 +105,16 @@ def normalise_email(email: str) -> str:
     return email.strip().casefold()
 
 
+def _now_seconds() -> datetime:
+    """Current UTC time truncated to a whole second.
+
+    MySQL TIMESTAMP(0) rounds fractional seconds on the way in, so comparing a
+    value written here with the value read back only works if both are stored to
+    the same precision. Every new OTP path uses this clock.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None).replace(microsecond=0)
+
+
 def _validate_registration(full_name: str, email: str, password: str) -> None:
     if not full_name.strip() or len(full_name.strip()) > 150:
         raise AuthenticationError("Enter a name of up to 150 characters.")
@@ -95,6 +122,43 @@ def _validate_registration(full_name: str, email: str, password: str) -> None:
         raise AuthenticationError("Enter a valid email address.")
     if len(password) < 12:
         raise AuthenticationError("Password must contain at least 12 characters.")
+
+
+@dataclass(frozen=True)
+class RegistrationChallenge:
+    """Outcome of a registration start/resend.
+
+    ``code`` is populated only when a new code was generated and must be
+    delivered. ``existing_account`` is internal routing information: the API
+    answers every address with the same words so this cannot enumerate users.
+    """
+
+    email: str
+    full_name: str
+    code: str | None
+    existing_account: bool = False
+    retry_after_seconds: int = 0
+
+
+@dataclass(frozen=True)
+class ResendAttempt:
+    """One resend that has been charged but not yet delivered.
+
+    The new code exists only in memory until ``confirm_registration_otp_resend``
+    writes it, so a transport failure leaves the code already in the user's
+    inbox working. ``sends``/``issued_at`` are the compare-and-set token: a row
+    that changed underneath us (a concurrent resend, or a successful verify that
+    removed it) must not be overwritten.
+    """
+
+    email: str
+    code: str | None = None
+    salt: str = ""
+    expires_at: datetime | None = None
+    issued_at: datetime | None = None
+    previous_last_sent_at: datetime | None = None
+    sends: int = 0
+    retry_after_seconds: int = 0
 
 
 class AuthService:
@@ -440,6 +504,400 @@ class AuthService:
         except Exception as error:
             connection.rollback(); logger.exception("Session revocation failed")
             raise AuthenticationError("Session is unavailable.") from error
+        finally:
+            cursor.close(); connection.close()
+
+    @staticmethod
+    def _load_otp_challenge(cursor: Cursor, email: str):
+        cursor.execute(
+            "SELECT id, full_name, phone, password_hash, otp_salt, otp_hash, attempts, sends, "
+            "window_started_at, last_sent_at, expires_at FROM registration_otp_challenges "
+            "WHERE email = %s FOR UPDATE",
+            (email,),
+        )
+        return cursor.fetchone()
+
+    @staticmethod
+    def _send_state(row) -> otp_policy.SendState | None:
+        if not row:
+            return None
+        return otp_policy.SendState(
+            sends=int(row.get("sends") or 0),
+            window_started_at=row["window_started_at"],
+            last_sent_at=row.get("last_sent_at"),
+        )
+
+    def _write_otp_challenge(self, cursor: Cursor, email: str, full_name: str, phone: str | None,
+                             password_hash: str, state: otp_policy.SendState | None, now) -> RegistrationChallenge:
+        """Create or replace the single live challenge for one address.
+
+        Replacing the row is what invalidates the previous code: only the newest
+        hash can ever verify.
+        """
+        code = otp_policy.generate_otp()
+        salt = otp_policy.new_salt()
+        counters = otp_policy.next_send_state(state, now)
+        expires_at = otp_policy.challenge_expiry(now)
+        cursor.execute(
+            "INSERT INTO registration_otp_challenges "
+            "(email, full_name, phone, password_hash, otp_salt, otp_hash, attempts, sends, "
+            " window_started_at, last_sent_at, expires_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE full_name = VALUES(full_name), phone = VALUES(phone), "
+            " password_hash = VALUES(password_hash), otp_salt = VALUES(otp_salt), "
+            " otp_hash = VALUES(otp_hash), attempts = 0, sends = VALUES(sends), "
+            " window_started_at = VALUES(window_started_at), last_sent_at = VALUES(last_sent_at), "
+            " expires_at = VALUES(expires_at)",
+            (
+                email, full_name, phone, password_hash, salt,
+                otp_policy.hash_otp(code, salt), counters.sends,
+                counters.window_started_at, counters.last_sent_at, expires_at,
+            ),
+        )
+        self._audit(cursor, None, "registration_otp_requested")
+        return RegistrationChallenge(email=email, full_name=full_name, code=code)
+
+    def start_registration_otp(self, full_name: str, email: str, phone: str | None, password: str) -> RegistrationChallenge:
+        """Begin an email-verified registration without creating an account.
+
+        A pending registration is a challenge row, never a ``users`` row, so an
+        unverified address cannot sign in and never receives a session.
+        """
+        _validate_registration(full_name, email, password)
+        normalised = normalise_email(email)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            cursor.execute("SELECT id FROM users WHERE email = %s", (normalised,))
+            if cursor.fetchone() is not None:
+                connection.commit()
+                return RegistrationChallenge(normalised, full_name.strip(), None, existing_account=True)
+            row = self._load_otp_challenge(cursor, normalised)
+            state = self._send_state(row)
+            if not otp_policy.send_allowed(state, now):
+                connection.commit()
+                retry_after = otp_policy.cooldown_remaining_seconds(state.last_sent_at if state else None, now)
+                return RegistrationChallenge(normalised, full_name.strip(), None, retry_after_seconds=retry_after)
+            challenge = self._write_otp_challenge(
+                cursor, normalised, full_name.strip(), phone, PASSWORD_HASHER.hash(password), state, now,
+            )
+            connection.commit()
+            return challenge
+        except AuthenticationError:
+            connection.rollback(); raise
+        except Exception as error:
+            connection.rollback(); logger.exception("Registration OTP start failed")
+            raise AuthenticationError("Registration is temporarily unavailable. Please try again.") from error
+        finally:
+            cursor.close(); connection.close()
+
+    # --- durable send limits -------------------------------------------
+
+    @staticmethod
+    def _same_moment(left, right) -> bool:
+        """Compare two database datetimes at the precision actually stored."""
+        if left is None or right is None:
+            return False
+        return left.replace(microsecond=0) == right.replace(microsecond=0)
+
+    def _consume_limit(self, cursor: Cursor, bucket: str, now, *, limit: int, window_seconds: int) -> tuple[bool, int]:
+        """Charge one unit to ``bucket`` inside the caller's transaction.
+
+        ``INSERT IGNORE`` creates the row once; the following ``FOR UPDATE``
+        serialises every worker that shares the bucket, so two instances cannot
+        both spend the last unit.
+        """
+        cursor.execute(
+            "INSERT IGNORE INTO registration_send_limits (bucket, window_started_at, sends) "
+            "VALUES (%s, %s, 0)",
+            (bucket, now),
+        )
+        cursor.execute(
+            "SELECT window_started_at, sends FROM registration_send_limits WHERE bucket = %s FOR UPDATE",
+            (bucket,),
+        )
+        row = cursor.fetchone()
+        counter = None
+        if row:
+            counter = otp_policy.WindowCounter(
+                count=int(row.get("sends") or 0), window_started_at=row["window_started_at"],
+            )
+        updated, allowed = otp_policy.consume_window(
+            counter, now, limit=max(1, int(limit)), window_seconds=max(1, int(window_seconds)),
+        )
+        if not allowed:
+            return False, otp_policy.window_reset_seconds(counter, now, window_seconds)
+        cursor.execute(
+            "UPDATE registration_send_limits SET window_started_at = %s, sends = %s WHERE bucket = %s",
+            (updated.window_started_at, updated.count, bucket),
+        )
+        return True, 0
+
+    def consume_registration_send_budget(
+        self, buckets: list[tuple[str, int, int]],
+    ) -> tuple[bool, int]:
+        """Charge every bucket or none of them, and report the wait when refused.
+
+        All-or-nothing matters: a request refused by the per-IP bucket must not
+        also spend the deployment-wide budget (or vice versa). A failure of the
+        limit table itself fails **open** with one warning, so a missing
+        migration cannot take registration down; the per-address 5/hour cap in
+        the challenge row still applies in that case.
+        """
+        now = _now_seconds()
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            for bucket, limit, window_seconds in buckets:
+                allowed, retry_after = self._consume_limit(
+                    cursor, bucket, now, limit=limit, window_seconds=window_seconds,
+                )
+                if not allowed:
+                    # Undo the units already charged to earlier buckets.
+                    connection.rollback()
+                    return False, retry_after
+            connection.commit()
+            return True, 0
+        except Exception:
+            connection.rollback()
+            _warn_limits_unavailable()
+            return True, 0
+        finally:
+            cursor.close(); connection.close()
+
+    # --- resend without invalidating the delivered code -----------------
+
+    def begin_registration_otp_resend(self, email: str) -> ResendAttempt:
+        """Charge a resend and mint a new code without storing it yet.
+
+        The row's send counters are updated immediately (so a concurrent resend
+        is refused by the 60 s cooldown), but ``otp_hash`` is deliberately left
+        alone: the code already in the inbox keeps working until the replacement
+        is accepted by the mail provider.
+        """
+        normalised = normalise_email(email)
+        now = _now_seconds()
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            row = self._load_otp_challenge(cursor, normalised)
+            if not row:
+                connection.commit()
+                return ResendAttempt(email=normalised)
+            state = self._send_state(row)
+            if not otp_policy.send_allowed(state, now):
+                connection.commit()
+                retry_after = otp_policy.cooldown_remaining_seconds(state.last_sent_at if state else None, now)
+                return ResendAttempt(email=normalised, retry_after_seconds=retry_after)
+            counters = otp_policy.next_send_state(state, now)
+            code = otp_policy.generate_otp()
+            salt = otp_policy.new_salt()
+            cursor.execute(
+                "UPDATE registration_otp_challenges SET sends = %s, window_started_at = %s, "
+                "last_sent_at = %s WHERE id = %s",
+                (counters.sends, counters.window_started_at, now, row["id"]),
+            )
+            connection.commit()
+            return ResendAttempt(
+                email=normalised, code=code, salt=salt,
+                expires_at=otp_policy.challenge_expiry(now), issued_at=now,
+                previous_last_sent_at=row.get("last_sent_at"), sends=counters.sends,
+            )
+        except AuthenticationError:
+            connection.rollback(); raise
+        except Exception as error:
+            connection.rollback(); logger.exception("Registration OTP resend start failed")
+            raise AuthenticationError("Registration is temporarily unavailable. Please try again.") from error
+        finally:
+            cursor.close(); connection.close()
+
+    def confirm_registration_otp_resend(self, attempt: ResendAttempt) -> bool:
+        """Store the newly delivered code, but only if the row is still ours."""
+        if not attempt.code or not attempt.salt or attempt.expires_at is None or attempt.issued_at is None:
+            return False
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            row = self._load_otp_challenge(cursor, attempt.email)
+            if (
+                not row
+                or int(row.get("sends") or 0) != attempt.sends
+                or not self._same_moment(row.get("last_sent_at"), attempt.issued_at)
+            ):
+                # The challenge was verified, replaced or removed while the mail
+                # was in flight: never overwrite that newer state.
+                connection.commit()
+                return False
+            cursor.execute(
+                "UPDATE registration_otp_challenges SET otp_salt = %s, otp_hash = %s, "
+                "attempts = 0, expires_at = %s WHERE id = %s",
+                (
+                    attempt.salt, otp_policy.hash_otp(attempt.code, attempt.salt),
+                    attempt.expires_at, row["id"],
+                ),
+            )
+            self._audit(cursor, None, "registration_otp_requested")
+            connection.commit()
+            return True
+        except Exception:
+            connection.rollback()
+            logger.warning("New registration code was delivered but could not be stored")
+            return False
+        finally:
+            cursor.close(); connection.close()
+
+    def abort_registration_otp_resend(self, attempt: ResendAttempt) -> bool:
+        """Give the charged send back after a transport failure.
+
+        The previous code was never replaced, so the user is not locked out; this
+        only removes the 60 s cooldown and the hourly unit the failed attempt
+        consumed, so an immediate retry is allowed.
+        """
+        if attempt.issued_at is None:
+            return False
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            row = self._load_otp_challenge(cursor, attempt.email)
+            if not row or not self._same_moment(row.get("last_sent_at"), attempt.issued_at):
+                connection.commit()
+                return False
+            previous = attempt.previous_last_sent_at
+            if previous is None:
+                # No earlier send in this window: restore a moment that is already
+                # past its cooldown rather than the window start.
+                previous = attempt.issued_at - timedelta(seconds=otp_policy.OTP_RESEND_COOLDOWN_SECONDS)
+            cursor.execute(
+                "UPDATE registration_otp_challenges SET sends = GREATEST(sends - 1, 0), "
+                "last_sent_at = %s WHERE id = %s",
+                (previous, row["id"]),
+            )
+            connection.commit()
+            return True
+        except Exception:
+            connection.rollback()
+            logger.warning("Registration resend counter could not be rolled back")
+            return False
+        finally:
+            cursor.close(); connection.close()
+
+    # --- retention ------------------------------------------------------
+
+    def purge_expired_registration_otp_challenges(
+        self,
+        *,
+        retention_hours: int = otp_policy.OTP_CHALLENGE_RETENTION_HOURS,
+        batch_size: int = otp_policy.OTP_PURGE_BATCH_SIZE,
+        max_batches: int = otp_policy.OTP_PURGE_MAX_BATCHES,
+    ) -> int:
+        """Delete abandoned challenges in bounded batches.
+
+        Only rows that expired more than ``retention_hours`` ago are eligible, so
+        a live five-minute challenge can never be deleted here. Each batch is its
+        own committed transaction and the loop is capped, so a large backlog is
+        drained over several runs instead of holding one long lock.
+        """
+        if retention_hours < 1:
+            raise ValueError("Retention must be at least one hour.")
+        batch_size = max(1, int(batch_size))
+        cutoff = _now_seconds() - timedelta(hours=retention_hours)
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        removed_total = 0
+        try:
+            for _ in range(max(1, int(max_batches))):
+                cursor.execute(
+                    "DELETE FROM registration_otp_challenges WHERE expires_at < %s "
+                    "ORDER BY id LIMIT %s",
+                    (cutoff, batch_size),
+                )
+                removed = int(getattr(cursor, "rowcount", 0) or 0)
+                connection.commit()
+                removed_total += removed
+                if removed < batch_size:
+                    break
+            # Counter rows for windows that ended long ago are equally stale.
+            cursor.execute(
+                "DELETE FROM registration_send_limits WHERE window_started_at < %s", (cutoff,),
+            )
+            connection.commit()
+            return removed_total
+        except Exception:
+            connection.rollback()
+            logger.warning("Expired registration challenge cleanup failed")
+            return removed_total
+        finally:
+            cursor.close(); connection.close()
+
+    def discard_registration_otp(self, email: str) -> None:
+        """Remove a challenge whose email could not be delivered."""
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            cursor.execute("DELETE FROM registration_otp_challenges WHERE email = %s", (normalise_email(email),))
+            connection.commit()
+        except Exception:
+            connection.rollback(); logger.exception("Registration OTP cleanup failed")
+        finally:
+            cursor.close(); connection.close()
+
+    def verify_registration_otp(self, email: str, code: str) -> UserProfile:
+        """Verify a code and only then create the account, in one transaction."""
+        normalised = normalise_email(email)
+        cleaned = otp_policy.normalise_otp(code)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        connection = self._connection_factory(); cursor = connection.cursor(dictionary=True)
+        try:
+            if cleaned is None:
+                raise AuthenticationError("Enter the six-digit code from your email.")
+            row = self._load_otp_challenge(cursor, normalised)
+            if not row:
+                raise AuthenticationError("This verification code is invalid or has expired. Request a new code.")
+            if otp_policy.is_expired(row["expires_at"], now):
+                cursor.execute("DELETE FROM registration_otp_challenges WHERE id = %s", (row["id"],))
+                connection.commit()
+                raise AuthenticationError("This verification code has expired. Request a new code.")
+            if int(row.get("attempts") or 0) >= otp_policy.OTP_MAX_ATTEMPTS:
+                cursor.execute("DELETE FROM registration_otp_challenges WHERE id = %s", (row["id"],))
+                connection.commit()
+                raise AuthenticationError("Too many incorrect attempts. Request a new code.")
+            if not otp_policy.verify_otp(cleaned, str(row["otp_salt"]), str(row["otp_hash"])):
+                attempts, locked = otp_policy.register_attempt(int(row.get("attempts") or 0))
+                if locked:
+                    cursor.execute("DELETE FROM registration_otp_challenges WHERE id = %s", (row["id"],))
+                    self._audit(cursor, None, "registration_otp_locked", "failure")
+                else:
+                    cursor.execute(
+                        "UPDATE registration_otp_challenges SET attempts = %s WHERE id = %s",
+                        (attempts, row["id"]),
+                    )
+                connection.commit()
+                raise AuthenticationError(
+                    "Too many incorrect attempts. Request a new code." if locked
+                    else "That code is incorrect. Check the email and try again."
+                )
+            # The code is correct: create the account only now.
+            cursor.execute("SELECT id FROM users WHERE email = %s", (normalised,))
+            if cursor.fetchone() is not None:
+                cursor.execute("DELETE FROM registration_otp_challenges WHERE id = %s", (row["id"],))
+                connection.commit()
+                raise AuthenticationError("An account with that email already exists. Sign in instead.")
+            cursor.execute(
+                "INSERT INTO users (email, full_name, phone, password_hash, email_verified_at) "
+                "VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)",
+                (normalised, str(row["full_name"]), row.get("phone"), str(row["password_hash"])),
+            )
+            cursor.execute(
+                "SELECT id, email, full_name, phone, account_status, session_version, created_at, last_login_at "
+                "FROM users WHERE email = %s",
+                (normalised,),
+            )
+            created = cursor.fetchone()
+            cursor.execute("DELETE FROM registration_otp_challenges WHERE id = %s", (row["id"],))
+            self._audit(cursor, created["id"], "account_registered")
+            self._audit(cursor, created["id"], "email_verified")
+            self._audit(cursor, created["id"], "registration_otp_verified")
+            connection.commit()
+            return self._profile(created)
+        except AuthenticationError:
+            connection.rollback(); raise
+        except Exception as error:
+            connection.rollback(); logger.exception("Registration OTP verification failed")
+            raise AuthenticationError("We could not complete registration. Please try again.") from error
         finally:
             cursor.close(); connection.close()
 

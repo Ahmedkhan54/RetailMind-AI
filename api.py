@@ -47,7 +47,6 @@ from retailmind.segmentation import segment_customers
 from data_sources import detect_column_mapping, duplicate_source_columns, profile_data, profile_schema, read_uploaded_file
 from retailmind.ai.chat import answer_question
 from retailmind.ai.provider import get_provider
-from retailmind.ai.rag import MIN_RELEVANCE, RAGError, RAGStore
 from retailmind.config import get_ai_config, state_dir
 from retailmind.utils import parse_dates
 from retailmind.schema import infer_schema
@@ -57,7 +56,7 @@ from threading import RLock
 from src.auth.api import auth_service, database_connection, require_authenticated_user, router as account_router
 from src.auth.email import email_status, log_email_configuration
 from src.auth.service import AuthenticationError, UserProfile
-from src.storage.factory import storage_from_environment, validate_storage_configuration
+from src.storage.factory import storage_from_environment, storage_status, validate_storage_configuration
 from src.storage.uploads import (
     UploadStorageError,
     UploadStorageUnavailable,
@@ -96,13 +95,16 @@ class DatasetRecord:
 DATASETS: OrderedDict[str, DatasetRecord] = OrderedDict()
 logger = logging.getLogger("retailmind.api")
 _ACTIVE_STORAGE_BACKEND = (os.getenv("RETAIL_UPLOAD_STORAGE_BACKEND") or "filesystem").strip().lower()
-if os.getenv("RENDER") and _ACTIVE_STORAGE_BACKEND != "r2" and not os.getenv("RETAIL_UPLOAD_STORAGE_DIR"):
-    # Render's default filesystem is ephemeral. Surface the misconfiguration in
-    # the logs instead of silently losing uploads after a restart.
+if os.getenv("RENDER") and _ACTIVE_STORAGE_BACKEND != "r2":
+    # Render's default filesystem is ephemeral even when a directory is set: it
+    # survives the process but not a deploy, restart or spin-down. Say so plainly
+    # instead of letting a deployment believe uploads are durable, and keep the
+    # configured backend untouched (switching providers is an operator decision).
     logger.warning(
-        "RETAIL_UPLOAD_STORAGE_DIR is not set and R2 is not enabled; uploads will use Render's "
-        "ephemeral disk and may disappear after a restart. Set RETAIL_UPLOAD_STORAGE_BACKEND=r2 "
-        "(recommended) or mount a persistent disk and set the directory variable."
+        "Uploads are stored on the local filesystem, which Render does NOT persist across "
+        "deploys or restarts unless a persistent disk is mounted and RETAIL_UPLOAD_STORAGE_DIR "
+        "points at it. Upload metadata in MySQL will survive, the files will not. "
+        "Set RETAIL_UPLOAD_STORAGE_BACKEND=r2 before accepting production uploads."
     )
 # Report the mail transport once at startup. Without this line a missing or
 # host-blocked provider is only discovered when a user says no email arrived.
@@ -110,8 +112,6 @@ log_email_configuration()
 # Fail fast: an enabled remote backend with incomplete configuration must stop
 # the process instead of silently writing to ephemeral local storage.
 validate_storage_configuration(Path(__file__).resolve().parent)
-RAG_STORES: dict[int, RAGStore] = {}
-RAG_LOCK = RLock()
 API_TOKEN = os.environ.get("RETAILMIND_API_TOKEN")
 app = FastAPI(title="RetailMind AI Python API", version="0.1.0")
 app.include_router(account_router)
@@ -388,6 +388,8 @@ def readiness() -> JSONResponse:
             "datasets": len(DATASETS),
             # Deployment-wide mail configuration, never an address or a key.
             "mail": email_status(),
+            # Backend name and a durability flag only: no path, bucket or key.
+            "upload_storage": storage_status(),
         },
         headers=headers,
     )
@@ -809,170 +811,6 @@ def business_chat(payload: ChatRequest, user: UserProfile = Depends(require_auth
         "sources": response.sources,
         "followups": response.followups,
         "note": response.note,
-    }
-
-
-class RAGQuestion(BaseModel):
-    question: str = Field(min_length=1, max_length=2000)
-    history: list[dict[str, str]] = Field(default_factory=list, max_length=20)
-
-
-def rag_store_path(user_id: int) -> Path:
-    return state_dir() / "rag" / f"user-{int(user_id)}.json"
-
-
-def get_rag_store(user_id: int) -> RAGStore:
-    """Return the user's index, recovering it from disk after a restart."""
-    with RAG_LOCK:
-        store = RAG_STORES.get(user_id)
-        if store is None:
-            store = RAGStore.load(str(rag_store_path(user_id)))
-            RAG_STORES[user_id] = store
-        return store
-
-
-def persist_rag_store(user_id: int, store: RAGStore) -> None:
-    try:
-        store.save(str(rag_store_path(user_id)))
-        for document in store.documents.values():
-            document["status"] = "indexed"
-    except OSError:
-        # Indexing still works in memory; status is reported honestly below.
-        for document in store.documents.values():
-            document["status"] = "indexed (not persisted)"
-
-
-@app.get("/api/ai/rag/documents", dependencies=[Depends(require_api_token)])
-def list_rag_documents(user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    with RAG_LOCK:
-        documents = sorted(store.documents.values(), key=lambda item: str(item["name"]).casefold())
-        chunk_count = len(store.chunks)
-    return {
-        "documents": documents,
-        "chunks": chunk_count,
-        "storage": "persistent-disk",
-        "retrieval": {"mode": "hybrid lexical + vector", "min_relevance": MIN_RELEVANCE},
-    }
-
-
-@app.get("/api/ai/rag/status", dependencies=[Depends(require_api_token)])
-def rag_status(user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    config = get_ai_config().public_status()
-    with RAG_LOCK:
-        chunk_count = len(store.chunks)
-        documents = len(store.documents)
-    return {
-        "documents": documents,
-        "chunks": chunk_count,
-        "persistence": str(rag_store_path(user.id)),
-        "retrieval": {"mode": "hybrid lexical + vector", "min_relevance": MIN_RELEVANCE},
-        "generation": config,
-    }
-
-
-@app.post("/api/ai/rag/documents", dependencies=[Depends(require_api_token)])
-async def add_rag_document(
-    file: UploadFile = File(...),
-    user: UserProfile = Depends(require_authenticated_user),
-) -> dict[str, Any]:
-    filename = file.filename or ""
-    suffix = os.path.splitext(filename)[1].lower()
-    if filename != os.path.basename(filename) or "/" in filename or "\\\\" in filename or len(filename) > 255:
-        raise HTTPException(status_code=400, detail="Choose a document with a simple filename.")
-    if suffix not in {".txt", ".md", ".csv", ".json", ".pdf", ".docx", ".xlsx", ".xls", ".xlsm"}:
-        raise HTTPException(status_code=415, detail="Upload TXT, MD, CSV, JSON, PDF, DOCX, or an Excel workbook.")
-    content = file.file.read(5 * 1024 * 1024 + 1)
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="RAG documents must be 5 MB or smaller.")
-    if not content:
-        raise HTTPException(status_code=400, detail="The selected document is empty.")
-    store = get_rag_store(user.id)
-    try:
-        with RAG_LOCK:
-            duplicate = store.has_duplicate(content)
-            if duplicate:
-                return {
-                    "document": dict(store.documents[duplicate]),
-                    "chunk_count": int(store.documents[duplicate].get("chunks") or 0),
-                    "duplicate": True,
-                    "message": f"This file is already indexed as {duplicate}.",
-                }
-            if filename not in store.documents and len(store.documents) >= 25:
-                raise HTTPException(status_code=413, detail="A workspace can hold up to 25 RAG documents.")
-            chunk_count = store.add_document(filename, content, provider=get_provider())
-            document = dict(store.documents[filename])
-            persist_rag_store(user.id, store)
-            document = dict(store.documents[filename])
-    except RAGError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    return {
-        "document": document,
-        "chunk_count": chunk_count,
-        "duplicate": False,
-        "storage": "persistent-disk",
-        "generation": get_ai_config().public_status(),
-    }
-
-
-@app.post("/api/ai/rag/documents/{document_name}/reindex", dependencies=[Depends(require_api_token)])
-def reindex_rag_document(document_name: str, user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    provider = get_provider()
-    with RAG_LOCK:
-        if document_name not in store.documents:
-            raise HTTPException(status_code=404, detail="Document not found.")
-        chunks = [chunk for chunk in store.chunks if chunk.doc_name == document_name]
-        if not chunks:
-            raise HTTPException(status_code=422, detail="This document has no indexed text to rebuild.")
-        texts = [chunk.text for chunk in chunks]
-        embeddings = provider.embed(texts) if provider.available else None
-        if not embeddings:
-            from retailmind.ai.provider import local_embed
-
-            embeddings = local_embed(texts)
-            kind = "local"
-        else:
-            kind = "provider"
-        for chunk, embedding in zip(chunks, embeddings):
-            chunk.embedding = embedding
-        store.documents[document_name]["embedding"] = kind
-        persist_rag_store(user.id, store)
-    return {"ok": True, "document": document_name, "chunks": len(chunks), "embedding": kind}
-
-
-@app.delete("/api/ai/rag/documents/{document_name}", dependencies=[Depends(require_api_token)])
-def remove_rag_document(document_name: str, user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    with RAG_LOCK:
-        removed = store.remove_document(document_name)
-        if removed:
-            persist_rag_store(user.id, store)
-    if not removed:
-        raise HTTPException(status_code=404, detail="Document not found.")
-    return {"ok": True}
-
-
-@app.post("/api/ai/rag", dependencies=[Depends(require_api_token)])
-def rag_answer(payload: RAGQuestion, user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    history = [
-        {"role": turn.get("role", "user"), "content": turn.get("content", "")}
-        for turn in payload.history[-6:]
-        if turn.get("content")
-    ]
-    with RAG_LOCK:
-        answer = store.answer(payload.question.strip(), provider=get_provider(), history=history)
-    return {
-        "text": answer.text,
-        "verified_retrieval": answer.verified_retrieval,
-        "sources": [source.to_dict() for source in answer.sources],
-        "note": answer.note,
-        "used_llm": answer.used_llm,
-        "partial": answer.partial,
-        "unsupported_terms": answer.unsupported_terms,
-        "generation": get_ai_config().public_status(),
     }
 
 

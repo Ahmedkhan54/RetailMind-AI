@@ -20,7 +20,6 @@ import {
   Settings2,
   ShieldCheck,
   ShoppingBag,
-  Sparkles,
   Tags,
   Target,
   TrendingUp,
@@ -77,7 +76,6 @@ export const navigationGroups: NavigationGroup[] = [
     label: "AI intelligence",
     items: [
       { label: "AI Business Assistant", href: "/assistant", icon: Bot, description: "Ask questions grounded in your business data." },
-      { label: "RAG Knowledge Assistant", href: "/rag-assistant", icon: Sparkles, description: "Search business documents with source references." },
       { label: "Smart Business Insights", href: "/business-insights", icon: Lightbulb, description: "Surface notable changes and opportunities." },
       { label: "Smart Alerts", href: "/smart-alerts", icon: Bell, description: "Review important business and inventory signals." },
       { label: "Automated Customer Tagging", href: "/customer-tagging", icon: Tags, description: "Create useful customer tags from real activity." },

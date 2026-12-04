@@ -633,7 +633,13 @@ const SEGMENT_GUIDANCE: Record<string, string> = {
 async function fetchJson<T>(url: string): Promise<T> {
   const response = await fetch(url, { cache: "no-store" });
   const payload = await response.json();
-  if (!response.ok) throw new Error(payload.detail || "Could not load this analysis.");
+  if (!response.ok) {
+    // The status is carried on the error so a 401 can be recognised centrally as
+    // an expired session (see AppProviders), separately from an ordinary failure.
+    const error = new Error(payload.detail || "Could not load this analysis.") as Error & { status?: number };
+    error.status = response.status;
+    throw error;
+  }
   return payload as T;
 }
 
@@ -1098,147 +1104,7 @@ function AssistantWorkspace({ item }: { item: NavigationItem }) {
           {!answer && !asking && dataset ? <p className="assistant-note">Ask a question above. Answers are computed from your active dataset and are never generated from placeholder values.</p> : null}
           {!dataset ? <p className="assistant-note"><LockKeyhole aria-hidden="true" /> Upload a dataset before sending questions.</p> : null}
         </CardContent></Card>
-        <Card className="panel-card evidence-card"><CardHeader><CardTitle className="panel-title">Answer sources</CardTitle><p className="panel-subtitle">Evidence for generated responses.</p></CardHeader><CardContent><EmptyState icon={Search} title="Source records are available" description="Answers are computed from your active dataset. Document citations are part of the separate RAG workspace." action="Open RAG assistant" href="/rag-assistant" /></CardContent></Card>
-      </div>
-    </div>
-  );
-}
-
-type RAGDocument = { name: string; characters: number; chunks: number; pages?: number | null; embedding?: string; doc_id?: string; status?: string };
-type RAGSource = { doc_name: string; chunk_index: number; score: number; excerpt: string; page?: number | null; chunk_id?: string; citation?: string };
-type RAGResponse = { text: string; verified_retrieval: boolean; sources: RAGSource[]; note: string; used_llm: boolean; partial?: boolean; unsupported_terms?: string[]; generation?: { available: boolean; provider: string; model: string | null; message: string } };
-type RAGTurn = { question: string; answer: RAGResponse };
-
-function RagAssistantPage({ item }: { item: NavigationItem }) {
-  const { data, error: loadError, isLoading, mutate } = useSWR<{ documents: RAGDocument[]; storage: string }>("/api/retailmind/ai/rag/documents", fetchJson);
-  const [file, setFile] = useState<File | null>(null);
-  const [question, setQuestion] = useState("");
-  const [answer, setAnswer] = useState<RAGResponse | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [asking, setAsking] = useState(false);
-  const [actionError, setActionError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [turns, setTurns] = useState<RAGTurn[]>([]);
-  const [reindexing, setReindexing] = useState("");
-
-  async function uploadDocument(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!file || uploading) return;
-    setUploading(true);
-    setActionError("");
-    setNotice("");
-    const formData = new FormData();
-    formData.append("file", file);
-    try {
-      const response = await fetch("/api/retailmind/ai/rag/documents", { method: "POST", body: formData });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The document could not be indexed.");
-      setFile(null);
-      setNotice(`${payload.document.name} is indexed with ${payload.chunk_count} source chunks.`);
-      await mutate();
-    } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : "The document could not be indexed.");
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  async function reindexDocument(name: string) {
-    setActionError("");
-    setNotice("");
-    setReindexing(name);
-    try {
-      const response = await fetch(`/api/retailmind/ai/rag/documents/${encodeURIComponent(name)}/reindex`, { method: "POST" });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The document could not be re-indexed.");
-      await mutate();
-      setNotice(`${name} was re-indexed with ${payload.chunks} chunks using ${payload.embedding} embeddings.`);
-    } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : "The document could not be re-indexed.");
-    } finally {
-      setReindexing("");
-    }
-  }
-
-  async function removeDocument(name: string) {
-    setActionError("");
-    setNotice("");
-    try {
-      const response = await fetch(`/api/retailmind/ai/rag/documents/${encodeURIComponent(name)}`, { method: "DELETE" });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The document could not be removed.");
-      await mutate();
-      setNotice(`${name} was removed from this session index.`);
-    } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : "The document could not be removed.");
-    }
-  }
-
-  async function askQuestion(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!question.trim() || asking || !data?.documents.length) return;
-    setAsking(true);
-    setActionError("");
-    setNotice("");
-    try {
-      const response = await fetch("/api/retailmind/ai/rag", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          question: question.trim(),
-          history: turns.flatMap((turn) => [
-            { role: "user", content: turn.question },
-            { role: "assistant", content: turn.answer.text },
-          ]),
-        }),
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The retrieval assistant could not answer.");
-      const responsePayload = payload as RAGResponse;
-      setAnswer(responsePayload);
-      setTurns((current) => [...current, { question: question.trim(), answer: responsePayload }]);
-    } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : "The retrieval assistant could not answer.");
-    } finally {
-      setAsking(false);
-    }
-  }
-
-  return (
-    <div className="page-stack">
-      <PageHeading item={item} />
-      <div className="rag-layout">
-        <Card className="panel-card rag-chat-card">
-          <CardHeader><CardTitle className="panel-title">Ask your documents</CardTitle><p className="panel-subtitle">Answers use retrieved text and cite the source document and chunk.</p></CardHeader>
-          <CardContent>
-            <form className="rag-question-form" onSubmit={askQuestion}>
-              <label htmlFor="rag-question">Your question</label>
-              <textarea id="rag-question" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask a question supported by your uploaded documents…" rows={3} maxLength={2000} disabled={!data?.documents.length || asking} />
-              <div className="rag-question-footer"><span>{data?.documents.length ? `${data.documents.length} indexed document${data.documents.length === 1 ? "" : "s"}` : "Upload a document to begin"}</span><Button type="submit" disabled={!question.trim() || !data?.documents.length || asking}>{asking ? "Retrieving…" : "Ask documents"}</Button></div>
-            </form>
-            {loadError ? <p className="assistant-error" role="alert">{loadError.message}</p> : null}
-            {actionError ? <p className="assistant-error" role="alert">{actionError}</p> : null}
-            {notice ? <p className="upload-message" role="status">{notice}</p> : null}
-            {isLoading ? <div className="loading-panel" aria-label="Loading document index" /> : null}
-            {asking ? <div className="rag-answer" role="status" aria-live="polite"><p>Searching the indexed documents and preparing a grounded answer…</p></div> : null}
-            {answer ? <div className="rag-answer" role="status"><div className="rag-answer-heading"><strong>Answer</strong><Badge variant="secondary">{answer.sources.length ? "Source-backed" : "No supporting evidence"}</Badge><Badge variant="outline">{answer.used_llm ? "LLM grounded in sources" : "Extractive · no LLM configured"}</Badge>{answer.partial ? <Badge variant="outline">Limited coverage</Badge> : null}</div><StructuredAnswer text={answer.text} /><small>{answer.note}</small>{answer.generation ? <small>{answer.generation.message}</small> : null}{answer.sources.length ? <div className="rag-sources"><h3>Sources</h3>{answer.sources.map((source) => <article key={source.chunk_id ?? `${source.doc_name}-${source.chunk_index}`}><strong>{source.doc_name}{source.page ? ` · page ${source.page}` : ""} · chunk {source.chunk_index + 1}</strong><span>Relevance {source.score.toFixed(2)}</span><p>{source.excerpt}</p></article>)}</div> : null}</div> : null}
-            {turns.length > 1 ? <div className="rag-conversation" aria-label="Conversation history"><h3 className="rag-conversation-title">Conversation</h3>{turns.slice(0, -1).map((turn, index) => <div className="rag-turn" key={index}><strong>You asked</strong><p>{turn.question}</p><strong>Answer</strong><p>{turn.answer.text.slice(0, 600)}{turn.answer.text.length > 600 ? "…" : ""}</p></div>)}</div> : null}
-          </CardContent>
-        </Card>
-        <Card className="panel-card rag-documents-card">
-          <CardHeader><CardTitle className="panel-title">Knowledge sources</CardTitle><p className="panel-subtitle">Up to 25 documents, 5 MB each.</p></CardHeader>
-          <CardContent>
-            <form className="rag-upload-form" onSubmit={uploadDocument}>
-              <label htmlFor="rag-file">Add a document</label>
-              <input id="rag-file" type="file" accept=".txt,.md,.csv,.json,.pdf,.docx,.xlsx,.xls,.xlsm" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
-              <Button type="submit" variant="outline" size="sm" disabled={!file || uploading}>{uploading ? "Indexing…" : "Index document"}</Button>
-            </form>
-            <div className="rag-document-list" aria-live="polite">
-              {data?.documents.length ? data.documents.map((document) => <div className="rag-document-row" key={document.name}><span className="file-type-icon"><FileText aria-hidden="true" /></span><div><strong>{document.name}</strong><span>{document.chunks} chunks · {document.characters.toLocaleString()} characters{document.pages ? ` · ${document.pages} pages` : ""} · {document.embedding ?? "local"} embeddings{document.status ? ` · ${document.status}` : ""}</span></div><div className="rag-document-actions"><Button variant="ghost" size="sm" disabled={reindexing === document.name} aria-label={`Re-index ${document.name}`} onClick={() => reindexDocument(document.name)}>{reindexing === document.name ? "Re-indexing…" : "Re-index"}</Button><Button variant="ghost" size="sm" aria-label={`Remove ${document.name}`} onClick={() => removeDocument(document.name)}>Remove</Button></div></div>) : !isLoading ? <EmptyState icon={FileText} title="No documents indexed" description="Add a text, spreadsheet, JSON, PDF, DOCX, or Excel file to create a private retrieval index." /> : null}
-            </div>
-            <p className="rag-storage-note"><ShieldCheck aria-hidden="true" /> The index and document metadata are persisted per account and reloaded automatically after the Python service restarts. Documents are visible only to the signed-in owner.</p>
-          </CardContent>
-        </Card>
+        <Card className="panel-card evidence-card"><CardHeader><CardTitle className="panel-title">Answer sources</CardTitle><p className="panel-subtitle">Evidence for generated responses.</p></CardHeader><CardContent><EmptyState icon={Search} title="Source records are available" description="Answers are computed from your active dataset; every figure comes from the same verified response." /></CardContent></Card>
       </div>
     </div>
   );
@@ -1246,7 +1112,6 @@ function RagAssistantPage({ item }: { item: NavigationItem }) {
 
 function IntelligencePage({ item }: { item: NavigationItem }) {
   const { dataset } = useDataset();
-  const isRag = item.href === "/rag-assistant";
   const isSegmentation = item.href === "/customer-segmentation" || item.href === "/customer-tagging";
   const isCustomerTagging = item.href === "/customer-tagging";
   const [customerPage, setCustomerPage] = useState({ datasetId: "", offset: 0 });
@@ -1281,7 +1146,7 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
   if (insightDateFrom) insightParams.set("date_from", insightDateFrom);
   if (insightDateTo) insightParams.set("date_to", insightDateTo);
   const insightQuery = insightParams.toString();
-  const endpoint = !dataset || item.href === "/assistant" || isRag ? null
+  const endpoint = !dataset || item.href === "/assistant" ? null
     : isSegmentation ? `/api/retailmind/segmentation/${encodeURIComponent(dataset.id)}${segmentationQuery}`
       : item.href === "/smart-alerts" ? `/api/retailmind/ai/alerts/${encodeURIComponent(dataset.id)}`
         : `/api/retailmind/ai/insights/${encodeURIComponent(dataset.id)}${insightQuery ? `?${insightQuery}` : ""}`;
@@ -1364,7 +1229,6 @@ function IntelligencePage({ item }: { item: NavigationItem }) {
   );
 
   if (item.href === "/assistant") return <AssistantWorkspace item={item} />;
-  if (isRag) return <RagAssistantPage item={item} />;
 
   const list = isSegmentation ? (isCustomerTagging ? data?.customers ?? [] : data?.summary ?? []) : [];
   const fields = list.length ? Object.keys(list[0]) : [];
@@ -1930,7 +1794,7 @@ function DataConnectionsPage({ item }: { item: NavigationItem }) {
         <Card className="panel-card"><CardHeader className="panel-header"><div><CardTitle className="panel-title">Python analytics service</CardTitle><p className="panel-subtitle">The existing Streamlit app remains available; Next.js calls this additive FastAPI adapter.</p></div><Badge variant={health?.status === "ok" ? "secondary" : "outline"}>{isLoading ? "Checking" : error ? "Unavailable" : "Running"}</Badge></CardHeader><CardContent>
           {error ? <p className="assistant-error" role="alert">{error.message}</p> : null}
           <div className="connection-detail"><span className="connection-detail-icon"><Database aria-hidden="true" /></span><div><strong>Account-scoped MySQL data</strong><p>Authentication, owner monitoring, saved reports, goals, preferences, upload history, and persistent upload metadata use the existing parameterized service methods.</p></div></div>
-          <div className="connection-detail"><span className="connection-detail-icon"><Wrench aria-hidden="true" /></span><div><strong>Preserved backend boundary</strong><p>Dashboard calculations, forecasting, segmentation, inventory recommendations, AI answers, RAG retrieval, and exports continue to call the original Python modules. Streamlit was not replaced.</p></div></div>
+          <div className="connection-detail"><span className="connection-detail-icon"><Wrench aria-hidden="true" /></span><div><strong>Preserved backend boundary</strong><p>Dashboard calculations, forecasting, segmentation, inventory recommendations, AI answers, and exports continue to call the original Python modules. Streamlit was not replaced.</p></div></div>
           <div className="backend-contract"><span>API service status</span><code>{health?.service ?? "Not verified"} · {health?.storage ?? "MySQL-backed account storage"}</code></div>
           <p className="dashboard-footnote">The preview API listens on the local workspace. A production deployment must host the Python service and its user-scoped file volume alongside the Next.js app.</p>
         </CardContent></Card>

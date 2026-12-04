@@ -110,7 +110,7 @@ export function HelpCenterPage() {
               >
                 <Icon className="w-4 h-4 shrink-0" />
                 <div className="min-w-0">
-                  <p className="text-xs truncate">{topic.label}</p>
+                  <p className="text-xs leading-snug">{topic.label}</p>
                   <p className={cn("text-[10px]", isSelected ? "text-slate-400 font-normal" : "text-[#c8e6c9]")}>
                     {topic.articles}
                   </p>

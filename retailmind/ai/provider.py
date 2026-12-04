@@ -1,8 +1,7 @@
 """AI provider abstractions and deterministic local embeddings.
 
 The application never *depends* on an AI provider.  When no key is configured
-all calculations, dashboards, rule-based NLP and extractive RAG continue to
-work.  When a provider is configured it is used only for language generation
+all calculations, dashboards and rule-based NLP continue to work.  When a provider is configured it is used only for language generation
 and optionally embeddings; numeric answers remain pandas-verified.
 """
 
