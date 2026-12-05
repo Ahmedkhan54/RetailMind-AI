@@ -11,7 +11,7 @@ This package contains the Phase 1 platform foundation:
 * ``retailmind.filters``  — universal interactive filters
 * ``retailmind.storage``  — session/local dashboard persistence and undo/redo
 * ``retailmind.ui``       — Power BI-inspired layout and theming helpers
-* ``retailmind.ai``       — NLP, chatbot, dashboard assistant, insights and RAG
+* ``retailmind.ai``       — NLP, chatbot, dashboard assistant and insights
 
 The running application entry point remains ``dashboard.py`` at the project root.
 """

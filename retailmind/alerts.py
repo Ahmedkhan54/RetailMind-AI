@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from retailmind.schema import DatasetSchema
+from retailmind.utils import parse_dates
 
 
 SEVERITIES = ("critical", "warning", "info")
@@ -84,7 +85,9 @@ def _severity_from_change(change: float, warning: float, critical: float) -> str
 
 
 def _window_bounds(dates: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp, pd.Timestamp, str] | None:
-    clean = pd.to_datetime(dates, format="mixed", errors="coerce").dropna()
+    # Serial Excel dates must be read here too: without them every window bound
+    # is empty and a serial-dated dataset silently reports no alerts at all.
+    clean = parse_dates(dates).dropna()
     if clean.empty:
         return None
     start, end = clean.min(), clean.max()
@@ -108,7 +111,7 @@ def _window_bounds(dates: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp, pd.Tim
 def _metric_sum(frame: pd.DataFrame, column: str | None, start: pd.Timestamp, end: pd.Timestamp, date_column: str) -> float:
     if not column or column not in frame.columns:
         return 0.0
-    dates = pd.to_datetime(frame[date_column], format="mixed", errors="coerce")
+    dates = parse_dates(frame[date_column])
     mask = dates.between(start, end)
     values = pd.to_numeric(frame.loc[mask, column], errors="coerce")
     return float(values.sum())
@@ -117,7 +120,7 @@ def _metric_sum(frame: pd.DataFrame, column: str | None, start: pd.Timestamp, en
 def _metric_count(frame: pd.DataFrame, column: str | None, start: pd.Timestamp, end: pd.Timestamp, date_column: str) -> int:
     if not column or column not in frame.columns:
         return 0
-    dates = pd.to_datetime(frame[date_column], format="mixed", errors="coerce")
+    dates = parse_dates(frame[date_column])
     mask = dates.between(start, end)
     return int(frame.loc[mask, column].nunique(dropna=True))
 
@@ -171,7 +174,7 @@ def _group_changes(
     if not dimension or not metric or not date:
         return []
     last_start, last_end, prev_start, prev_end, period = bounds
-    dates = pd.to_datetime(frame[date], format="mixed", errors="coerce")
+    dates = parse_dates(frame[date])
     working = pd.DataFrame(
         {
             "group": frame[dimension].astype("string"),
@@ -472,7 +475,7 @@ def detect_alerts(
 
     # Rolling-average movement for revenue when enough daily observations exist.
     if revenue:
-        dates = pd.to_datetime(frame[date_column], format="mixed", errors="coerce")
+        dates = parse_dates(frame[date_column])
         daily = (
             pd.DataFrame({"date": dates, "value": pd.to_numeric(frame[revenue], errors="coerce")})
             .dropna()
@@ -503,7 +506,7 @@ def detect_alerts(
 
     # Seasonal comparison when at least two years of monthly history exist.
     if revenue:
-        dates = pd.to_datetime(frame[date_column], format="mixed", errors="coerce")
+        dates = parse_dates(frame[date_column])
         monthly = (
             pd.DataFrame({"date": dates, "value": pd.to_numeric(frame[revenue], errors="coerce")})
             .dropna()

@@ -1,4 +1,4 @@
-"""RetailMind AI intelligence layer: provider, NLP, chat, assistant, insights, RAG."""
+"""RetailMind AI intelligence layer: provider, NLP, chat, assistant and insights."""
 
 from __future__ import annotations
 

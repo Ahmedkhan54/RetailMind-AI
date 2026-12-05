@@ -34,7 +34,8 @@ from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 
-from analytics import build_insights, calculate_kpis, grouped_performance, monthly_summary, prepare_data, safe_ratio
+from analytics import (build_insights, calculate_kpis, grouped_performance, monthly_summary, prepare_data,
+                       previous_period_kpis, safe_ratio)
 from retailmind.alerts import Alert, NotificationPreferences, SEVERITY_ORDER, detect_alerts, send_alert_digest, send_alert_email, send_test_email
 from retailmind.cleaning import DEFAULT_OPTIONS, analyse_cleaning, apply_cleaning
 from retailmind.exports import executive_pdf, markdown_report, workbook_bytes
@@ -46,15 +47,16 @@ from retailmind.segmentation import segment_customers
 from data_sources import detect_column_mapping, duplicate_source_columns, profile_data, profile_schema, read_uploaded_file
 from retailmind.ai.chat import answer_question
 from retailmind.ai.provider import get_provider
-from retailmind.ai.rag import MIN_RELEVANCE, RAGError, RAGStore
 from retailmind.config import get_ai_config, state_dir
+from retailmind.utils import parse_dates
 from retailmind.schema import infer_schema
 from src.analytics.enterprise import scenario_projection
 from src.business.goals import goal_progress
 from threading import RLock
 from src.auth.api import auth_service, database_connection, require_authenticated_user, router as account_router
+from src.auth.email import email_status, log_email_configuration
 from src.auth.service import AuthenticationError, UserProfile
-from src.storage.factory import storage_from_environment, validate_storage_configuration
+from src.storage.factory import storage_from_environment, storage_status, validate_storage_configuration
 from src.storage.uploads import (
     UploadStorageError,
     UploadStorageUnavailable,
@@ -93,20 +95,66 @@ class DatasetRecord:
 DATASETS: OrderedDict[str, DatasetRecord] = OrderedDict()
 logger = logging.getLogger("retailmind.api")
 _ACTIVE_STORAGE_BACKEND = (os.getenv("RETAIL_UPLOAD_STORAGE_BACKEND") or "filesystem").strip().lower()
-if os.getenv("RENDER") and _ACTIVE_STORAGE_BACKEND != "r2" and not os.getenv("RETAIL_UPLOAD_STORAGE_DIR"):
-    # Render's default filesystem is ephemeral. Surface the misconfiguration in
-    # the logs instead of silently losing uploads after a restart.
+if os.getenv("RENDER") and _ACTIVE_STORAGE_BACKEND != "r2":
+    # Render's default filesystem is ephemeral even when a directory is set: it
+    # survives the process but not a deploy, restart or spin-down. Say so plainly
+    # instead of letting a deployment believe uploads are durable, and keep the
+    # configured backend untouched (switching providers is an operator decision).
     logger.warning(
-        "RETAIL_UPLOAD_STORAGE_DIR is not set and R2 is not enabled; uploads will use Render's "
-        "ephemeral disk and may disappear after a restart. Set RETAIL_UPLOAD_STORAGE_BACKEND=r2 "
-        "(recommended) or mount a persistent disk and set the directory variable."
+        "Uploads are stored on the local filesystem, which Render does NOT persist across "
+        "deploys or restarts unless a persistent disk is mounted and RETAIL_UPLOAD_STORAGE_DIR "
+        "points at it. Upload metadata in MySQL will survive, the files will not. "
+        "Set RETAIL_UPLOAD_STORAGE_BACKEND=r2 before accepting production uploads."
     )
+# Report the mail transport once at startup. Without this line a missing or
+# host-blocked provider is only discovered when a user says no email arrived.
+log_email_configuration()
 # Fail fast: an enabled remote backend with incomplete configuration must stop
 # the process instead of silently writing to ephemeral local storage.
 validate_storage_configuration(Path(__file__).resolve().parent)
-RAG_STORES: dict[int, RAGStore] = {}
-RAG_LOCK = RLock()
 API_TOKEN = os.environ.get("RETAILMIND_API_TOKEN")
+# Compatibility shim for opentelemetry-api >= 1.46.0.
+# FastAPI 0.162.x calls opentelemetry._logs.get_logger with positional
+# arguments (name, version, logger_provider, ...), but opentelemetry-api 1.46.0
+# made every parameter after ``name`` keyword-only.  Translate the positional
+# call so FastAPI's built-in request/exception telemetry keeps working without
+# disabling application logging or FastAPI telemetry.  This is intentionally
+# narrow: it only adapts the logger factory and leaves all providers, exporters
+# and application logging untouched.
+try:
+    import opentelemetry._logs as _otel_logs
+
+    import inspect as _inspect
+
+    _original_otel_get_logger = _otel_logs.get_logger
+    _original_params = _inspect.signature(_original_otel_get_logger).parameters
+    # opentelemetry-api renamed the version keyword between releases
+    # (``instrumenting_library_version`` -> ``version``), so pick whichever the
+    # installed version actually accepts instead of hard-coding either name.
+    _version_kw = "version" if "version" in _original_params else "instrumenting_library_version"
+
+    def _otel_get_logger_compat(
+        name,
+        version="",
+        logger_provider=None,
+        schema_url=None,
+        attributes=None,
+        **kwargs,
+    ):
+        call_kwargs = {
+            _version_kw: version,
+            "schema_url": schema_url,
+            "attributes": attributes,
+        }
+        call_kwargs.update(kwargs)
+        if "logger_provider" in _original_params:
+            call_kwargs["logger_provider"] = logger_provider
+        return _original_otel_get_logger(name, **call_kwargs)
+
+    _otel_logs.get_logger = _otel_get_logger_compat
+except Exception:  # pragma: no cover - optional telemetry dependency
+    pass
+
 app = FastAPI(title="RetailMind AI Python API", version="0.1.0")
 app.include_router(account_router)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -375,7 +423,16 @@ def readiness() -> JSONResponse:
             except Exception:
                 pass
     return JSONResponse(
-        content={"status": "ready", "service": "retailmind-python", "database": "reachable", "datasets": len(DATASETS)},
+        content={
+            "status": "ready",
+            "service": "retailmind-python",
+            "database": "reachable",
+            "datasets": len(DATASETS),
+            # Deployment-wide mail configuration, never an address or a key.
+            "mail": email_status(),
+            # Backend name and a durability flag only: no path, bucket or key.
+            "upload_storage": storage_status(),
+        },
         headers=headers,
     )
 
@@ -796,168 +853,6 @@ def business_chat(payload: ChatRequest, user: UserProfile = Depends(require_auth
         "sources": response.sources,
         "followups": response.followups,
         "note": response.note,
-    }
-
-
-class RAGQuestion(BaseModel):
-    question: str = Field(min_length=1, max_length=2000)
-    history: list[dict[str, str]] = Field(default_factory=list, max_length=20)
-
-
-def rag_store_path(user_id: int) -> Path:
-    return state_dir() / "rag" / f"user-{int(user_id)}.json"
-
-
-def get_rag_store(user_id: int) -> RAGStore:
-    """Return the user's index, recovering it from disk after a restart."""
-    with RAG_LOCK:
-        store = RAG_STORES.get(user_id)
-        if store is None:
-            store = RAGStore.load(str(rag_store_path(user_id)))
-            RAG_STORES[user_id] = store
-        return store
-
-
-def persist_rag_store(user_id: int, store: RAGStore) -> None:
-    try:
-        store.save(str(rag_store_path(user_id)))
-        for document in store.documents.values():
-            document["status"] = "indexed"
-    except OSError:
-        # Indexing still works in memory; status is reported honestly below.
-        for document in store.documents.values():
-            document["status"] = "indexed (not persisted)"
-
-
-@app.get("/api/ai/rag/documents", dependencies=[Depends(require_api_token)])
-def list_rag_documents(user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    with RAG_LOCK:
-        documents = sorted(store.documents.values(), key=lambda item: str(item["name"]).casefold())
-        chunk_count = len(store.chunks)
-    return {
-        "documents": documents,
-        "chunks": chunk_count,
-        "storage": "persistent-disk",
-        "retrieval": {"mode": "hybrid lexical + vector", "min_relevance": MIN_RELEVANCE},
-    }
-
-
-@app.get("/api/ai/rag/status", dependencies=[Depends(require_api_token)])
-def rag_status(user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    config = get_ai_config().public_status()
-    with RAG_LOCK:
-        chunk_count = len(store.chunks)
-        documents = len(store.documents)
-    return {
-        "documents": documents,
-        "chunks": chunk_count,
-        "persistence": str(rag_store_path(user.id)),
-        "retrieval": {"mode": "hybrid lexical + vector", "min_relevance": MIN_RELEVANCE},
-        "generation": config,
-    }
-
-
-@app.post("/api/ai/rag/documents", dependencies=[Depends(require_api_token)])
-async def add_rag_document(
-    file: UploadFile = File(...),
-    user: UserProfile = Depends(require_authenticated_user),
-) -> dict[str, Any]:
-    filename = file.filename or ""
-    suffix = os.path.splitext(filename)[1].lower()
-    if filename != os.path.basename(filename) or "/" in filename or "\\\\" in filename or len(filename) > 255:
-        raise HTTPException(status_code=400, detail="Choose a document with a simple filename.")
-    if suffix not in {".txt", ".md", ".csv", ".json", ".pdf", ".docx", ".xlsx", ".xls", ".xlsm"}:
-        raise HTTPException(status_code=415, detail="Upload TXT, MD, CSV, JSON, PDF, DOCX, or an Excel workbook.")
-    content = file.file.read(5 * 1024 * 1024 + 1)
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="RAG documents must be 5 MB or smaller.")
-    if not content:
-        raise HTTPException(status_code=400, detail="The selected document is empty.")
-    store = get_rag_store(user.id)
-    try:
-        with RAG_LOCK:
-            duplicate = store.has_duplicate(content)
-            if duplicate:
-                return {
-                    "document": dict(store.documents[duplicate]),
-                    "chunk_count": int(store.documents[duplicate].get("chunks") or 0),
-                    "duplicate": True,
-                    "message": f"This file is already indexed as {duplicate}.",
-                }
-            if filename not in store.documents and len(store.documents) >= 25:
-                raise HTTPException(status_code=413, detail="A workspace can hold up to 25 RAG documents.")
-            chunk_count = store.add_document(filename, content, provider=get_provider())
-            document = dict(store.documents[filename])
-            persist_rag_store(user.id, store)
-            document = dict(store.documents[filename])
-    except RAGError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    return {
-        "document": document,
-        "chunk_count": chunk_count,
-        "duplicate": False,
-        "storage": "persistent-disk",
-        "generation": get_ai_config().public_status(),
-    }
-
-
-@app.post("/api/ai/rag/documents/{document_name}/reindex", dependencies=[Depends(require_api_token)])
-def reindex_rag_document(document_name: str, user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    provider = get_provider()
-    with RAG_LOCK:
-        if document_name not in store.documents:
-            raise HTTPException(status_code=404, detail="Document not found.")
-        chunks = [chunk for chunk in store.chunks if chunk.doc_name == document_name]
-        if not chunks:
-            raise HTTPException(status_code=422, detail="This document has no indexed text to rebuild.")
-        texts = [chunk.text for chunk in chunks]
-        embeddings = provider.embed(texts) if provider.available else None
-        if not embeddings:
-            from retailmind.ai.provider import local_embed
-
-            embeddings = local_embed(texts)
-            kind = "local"
-        else:
-            kind = "provider"
-        for chunk, embedding in zip(chunks, embeddings):
-            chunk.embedding = embedding
-        store.documents[document_name]["embedding"] = kind
-        persist_rag_store(user.id, store)
-    return {"ok": True, "document": document_name, "chunks": len(chunks), "embedding": kind}
-
-
-@app.delete("/api/ai/rag/documents/{document_name}", dependencies=[Depends(require_api_token)])
-def remove_rag_document(document_name: str, user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    with RAG_LOCK:
-        removed = store.remove_document(document_name)
-        if removed:
-            persist_rag_store(user.id, store)
-    if not removed:
-        raise HTTPException(status_code=404, detail="Document not found.")
-    return {"ok": True}
-
-
-@app.post("/api/ai/rag", dependencies=[Depends(require_api_token)])
-def rag_answer(payload: RAGQuestion, user: UserProfile = Depends(require_authenticated_user)) -> dict[str, Any]:
-    store = get_rag_store(user.id)
-    history = [
-        {"role": turn.get("role", "user"), "content": turn.get("content", "")}
-        for turn in payload.history[-6:]
-        if turn.get("content")
-    ]
-    with RAG_LOCK:
-        answer = store.answer(payload.question.strip(), provider=get_provider(), history=history)
-    return {
-        "text": answer.text,
-        "verified_retrieval": answer.verified_retrieval,
-        "sources": [source.to_dict() for source in answer.sources],
-        "note": answer.note,
-        "used_llm": answer.used_llm,
-        "generation": get_ai_config().public_status(),
     }
 
 
@@ -1431,7 +1326,14 @@ def business_insights(
             "notes": ["Map the required retail columns to calculate business insights."],
             "row_count": int(len(source_frame)),
         }
-    insights = build_insights(frame, {"sales_change": None}, dimensions={"category", "product_name"})
+    # The preceding equal-length period must be read from the full dataset, not
+    # from the already date-filtered frame, otherwise the comparison always
+    # reports that the previous period has no sales.
+    comparison: dict[str, float | None] = {"sales_change": None}
+    unfiltered = canonical_frame(record)
+    if unfiltered is not None and date_from is not None and date_to is not None:
+        comparison = previous_period_kpis(unfiltered, date_from, date_to, None, None, None)
+    insights = build_insights(frame, comparison, dimensions={"category", "product_name"})
     return {
         "available": True,
         "insights": insights,
@@ -1482,15 +1384,38 @@ def humanize_scope(scope: str) -> tuple[str, str]:
     return (value.strip(), labels.get(dimension.strip(), dimension.replace("_", " ").title()))
 
 
+def _stamp_first_detections(dataset_state: dict[str, Any], alerts: list[Alert]) -> bool:
+    """Record when each alert was first seen so its detection time is stable.
+
+    ``detect_alerts`` rebuilds alerts from the dataset on every request, so
+    ``Alert.detected_at`` is a fresh timestamp each time. The first-seen value
+    is written into the existing per-user alert state file (the same file that
+    already holds status/notes) and is never overwritten afterwards, so a
+    refresh, a new login or a CSV export all report the same detection time.
+    """
+    changed = False
+    for alert in alerts:
+        entry = dataset_state.setdefault(alert.id, {})
+        if not entry.get("first_detected_at"):
+            entry["first_detected_at"] = alert.detected_at
+            changed = True
+    return changed
+
+
 def merged_alert_rows(user_id: int, dataset_id: str, alerts: list[Alert]) -> list[dict[str, Any]]:
-    state = load_alert_state(user_id)
-    stored = (state.get("datasets") or {}).get(dataset_id, {})
+    with ALERT_STATE_LOCK:
+        state = load_alert_state(user_id)
+        stored = state.setdefault("datasets", {}).setdefault(dataset_id, {})
+        if _stamp_first_detections(stored, alerts):
+            save_alert_state(user_id, state)
     rows: list[dict[str, Any]] = []
     for alert in alerts:
         entry = stored.get(alert.id, {})
         value, dimension = humanize_scope(alert.scope)
         row = asdict(alert)
         row.update({
+            # A persisted first-seen time wins over the regenerated one.
+            "detected_at": entry.get("first_detected_at") or alert.detected_at,
             "status": entry.get("status", alert.status),
             "acknowledged_at": entry.get("updated_at", alert.acknowledged_at),
             "status_note": entry.get("note", ""),
@@ -1736,17 +1661,33 @@ def export_alerts_csv(
             "current_value", "previous_value", "percentage_change",
             "status", "timestamp"
         ])
+        def cell(row: dict[str, Any], key: str) -> Any:
+            value = row.get(key)
+            return "" if value is None else value
+
+        def percentage_change(row: dict[str, Any]) -> Any:
+            value = row.get("pct_change")
+            if value is None:
+                return ""
+            try:
+                return round(float(value) * 100, 2)
+            except (TypeError, ValueError):
+                return ""
+
         for row in rows:
+            # The merged alert rows use the Alert field names (metric, scope,
+            # scope_label, pct_change, detected_at). Reading the old aliases
+            # here silently exported empty columns.
             writer.writerow([
-                row.get("title", ""),
-                row.get("severity_label", ""),
-                row.get("alert_type", ""),
-                row.get("affected_entity", ""),
-                row.get("current_value", ""),
-                row.get("previous_value", ""),
-                row.get("percentage_change", ""),
-                row.get("status", ""),
-                row.get("timestamp", ""),
+                cell(row, "title"),
+                cell(row, "severity_label"),
+                cell(row, "metric"),
+                cell(row, "scope_label") or cell(row, "scope"),
+                cell(row, "current_value"),
+                cell(row, "previous_value"),
+                percentage_change(row),
+                cell(row, "status"),
+                cell(row, "detected_at"),
             ])
         csv_content = output.getvalue()
 
@@ -1847,15 +1788,19 @@ def customer_segmentation(
         filtered = filtered[filtered["customer_id"].astype("string").str.contains(search, case=False, regex=False, na=False)]
     if cluster is not None and "cluster" in filtered.columns:
         filtered = filtered[filtered["cluster"] == cluster]
-    sort_columns = {
-        "monetary": ("monetary", False),
-        "recency": ("recency", True),
-        "frequency": ("frequency", False),
-        "customer": ("customer_id", True),
+    # ``segment_customers`` renames recency/monetary to recency_days and
+    # monetary_value; accepting both spellings keeps the sort from being
+    # silently skipped (which previously returned monetary order for every sort).
+    sort_columns: dict[str, tuple[tuple[str, ...], bool]] = {
+        "monetary": (("monetary_value", "monetary"), False),
+        "recency": (("recency_days", "recency"), True),
+        "frequency": (("frequency",), False),
+        "customer": (("customer_id",), True),
     }
-    sort_column, ascending = sort_columns[sort]
-    if sort_column in filtered.columns:
-        filtered = filtered.sort_values(sort_column, ascending=ascending)
+    candidate_columns, ascending = sort_columns[sort]
+    sort_column = next((column for column in candidate_columns if column in filtered.columns), None)
+    if sort_column:
+        filtered = filtered.sort_values(sort_column, ascending=ascending, kind="stable")
     customers = filtered.iloc[offset : offset + limit]
     tags: dict[str, int] = {}
     if result.available and "customer_tag" in result.rfm.columns:
@@ -2035,7 +1980,10 @@ def filter_export_frame(
     if not date_column or date_column not in record.frame.columns:
         raise HTTPException(status_code=422, detail="A date column is required to apply a report date range.")
 
-    dates = pd.to_datetime(record.frame[date_column], format="mixed", errors="coerce", utc=True)
+    # ``parse_dates`` understands Excel serial day numbers as well as text
+    # dates; a plain "mixed" parse would read serials as 1970 nanoseconds and
+    # silently exclude every row from a report range.
+    dates = pd.to_datetime(parse_dates(record.frame[date_column]), utc=True, errors="coerce")
     mask = dates.notna()
     if date_from:
         mask &= dates >= pd.Timestamp(date_from, tz="UTC")

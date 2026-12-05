@@ -1,8 +1,20 @@
 "use client";
 
-import { createContext, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
-import useSWR from "swr";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import useSWR, { SWRConfig } from "swr";
 import { AnimationPreferenceProvider } from "@/lib/animation-preference";
+import { parseSessionPayload, type SessionData } from "@/lib/session-payload";
+import {
+  SESSION_WAKING_AFTER_MS,
+  SessionCheckError,
+  classifySessionStatus,
+  isUnauthorizedError,
+  parseRetryAfterMs,
+  runSessionCheck,
+  sessionAttemptTimeoutMs,
+} from "@/lib/session-check";
+
+export type { SessionData };
 
 export type ActiveDataset = {
   id: string;
@@ -24,17 +36,6 @@ export type DatasetSummary = {
   size_bytes: number;
   created_at: string;
   validation_status: string;
-};
-
-export type SessionData = {
-  user: {
-    id: number;
-    email: string;
-    full_name: string;
-    phone: string | null;
-    account_status: string;
-  };
-  role: "owner_admin" | "user";
 };
 
 type ApiError = Error & { status?: number };
@@ -71,6 +72,81 @@ async function fetchJson<T>(url: string): Promise<T> {
 
 export { fetchJson };
 
+export { parseSessionPayload } from "@/lib/session-payload";
+
+export const SESSION_KEY = "/api/retailmind/auth/session";
+
+/** At most one session re-check per this window after a data request 401s. */
+const EXPIRY_RECHECK_INTERVAL_MS = 5_000;
+
+/**
+ * One session attempt under its own abort budget.
+ *
+ * Every failure is normalised into a SessionCheckError so the retry policy in
+ * `runSessionCheck` can tell a sleeping backend (retry) from a rejected cookie
+ * (never retry) without inspecting free-form messages.
+ */
+async function requestSession(url: string, attempt: number): Promise<SessionData> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), sessionAttemptTimeoutMs(attempt));
+  try {
+    const response = await fetch(url, {
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const { kind, retryable, message } = classifySessionStatus(response.status);
+      // The proxy's Retry-After is authoritative for the pause that follows.
+      throw new SessionCheckError(
+        message,
+        response.status,
+        kind,
+        retryable,
+        parseRetryAfterMs(response.headers.get("retry-after")),
+      );
+    }
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new SessionCheckError(
+        "The analytics service returned an unexpected response. Retry the check.",
+        502,
+        "invalid",
+        false,
+      );
+    }
+    try {
+      return parseSessionPayload(payload);
+    } catch {
+      // A 2xx body that is not a session is a gateway/proxy problem, not a cold
+      // start: retrying would repeat the same wrong answer.
+      throw new SessionCheckError(
+        "The analytics service returned an unexpected response. Retry the check.",
+        502,
+        "invalid",
+        false,
+      );
+    }
+  } catch (reason) {
+    if (reason instanceof SessionCheckError) throw reason;
+    const timedOut = reason instanceof DOMException && reason.name === "AbortError";
+    const { kind, retryable, message } = classifySessionStatus(0);
+    throw new SessionCheckError(
+      timedOut
+        ? "The analytics server is taking longer than usual to respond. It may still be waking up."
+        : message,
+      0,
+      kind,
+      retryable,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 type DatasetContextValue = {
   dataset: ActiveDataset | null;
   datasets: DatasetSummary[];
@@ -80,10 +156,17 @@ type DatasetContextValue = {
   refreshDatasets: () => Promise<unknown>;
 };
 
+/**
+ * What the shell may show. `validating` and `waking` are both "no answer yet",
+ * but only `waking` promises a slow cold start instead of a normal wait, and
+ * `error` means the bounded retry budget is spent.
+ */
+export type SessionPhase = "validating" | "waking" | "ready" | "unauthenticated" | "error";
+
 type SessionContextValue = {
   session: SessionData | null;
-  sessionLoading: boolean;
-  sessionError: ApiError | undefined;
+  sessionPhase: SessionPhase;
+  sessionError: SessionCheckError | undefined;
   retrySession: () => Promise<unknown>;
 };
 
@@ -127,22 +210,86 @@ function readPersistedDatasetId(storageKey: string | null): string | null {
 }
 
 export function AppProviders({ children }: { children: ReactNode }) {
-  const { data: session, error: sessionError, isLoading: sessionLoading, mutate: retrySession } = useSWR<SessionData>(
-    "/api/retailmind/auth/session",
-    fetchJson,
+  const [slowStart, setSlowStart] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  /**
+   * The cached session a data 401 was observed for. Storing the payload itself
+   * (not a boolean) means a newly signed-in session is valid again on the very
+   * next render, without an effect that could race the shell's redirect.
+   */
+  const [expiredSession, setExpiredSession] = useState<SessionData | null>(null);
+
+  // Retries live inside the fetcher (bounded, with backoff) instead of SWR's
+  // fixed-interval retry, so a cold start is retried a few times and then stops.
+  const loadSession = useCallback(async () => {
+    setRetrying(false);
+    const result = await runSessionCheck<SessionData>({
+      attempt: (attempt) => requestSession(SESSION_KEY, attempt),
+      onRetry: () => setRetrying(true),
+    });
+    setRetrying(false);
+    if (!result.ok) throw result.failure;
+    return result.data;
+  }, []);
+
+  const { data: session, error: sessionError, isLoading: sessionLoading, mutate: revalidateSession } = useSWR<SessionData>(
+    SESSION_KEY,
+    loadSession,
     {
-      revalidateOnFocus: true,
-      dedupingInterval: 60000,
-      // One short retry smooths over a cold backend without masking a real outage.
-      shouldRetryOnError: true,
-      errorRetryCount: 1,
-      errorRetryInterval: 1500,
+      // Focus and reconnect revalidation fired extra session requests on every
+      // tab switch. The session is revalidated on sign-in, sign-out and retry.
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      dedupingInterval: 120000,
+      shouldRetryOnError: false,
+      errorRetryCount: 0,
     },
   );
+
+  // A check that is still running after a couple of seconds is much more likely
+  // to be a sleeping free instance than a slow database, so say so early. The
+  // flag is only ever set from the timer callback (never synchronously in the
+  // effect body), and a resolved session outranks it in `sessionPhase`.
+  useEffect(() => {
+    if (!sessionLoading || sessionError) return;
+    const timer = setTimeout(() => setSlowStart(true), SESSION_WAKING_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [sessionError, sessionLoading]);
+
+  const retrySession = useCallback(() => {
+    setSlowStart(false);
+    setRetrying(false);
+    return revalidateSession();
+  }, [revalidateSession]);
+
+  // A 401 from any authenticated data request means the cookie expired while
+  // the tab stayed open. Re-check the session so the shell can redirect to
+  // sign-in instead of leaving the user on a page full of errors. Only a 401
+  // qualifies: a 500, a 422 or a dropped connection is not a session decision,
+  // and the throttle (plus SWR's own request deduping) keeps this to one extra
+  // request even when several panels fail at once.
+  const lastExpiryCheck = useRef(0);
+  const handleDataError = useCallback((error: unknown) => {
+    if (!isUnauthorizedError(error)) return;
+    const now = Date.now();
+    if (now - lastExpiryCheck.current < EXPIRY_RECHECK_INTERVAL_MS) return;
+    lastExpiryCheck.current = now;
+    setSlowStart(false);
+    setRetrying(false);
+    // The 401 itself is proof that the cookie is no longer valid. It has to be
+    // recorded explicitly: SWR keeps the last successful session in its cache
+    // when a revalidation fails, so without this the shell would stay "ready"
+    // over a page full of errors. The re-check then replaces the stale entry
+    // with the server's real answer.
+    setExpiredSession(session ?? null);
+    void revalidateSession().catch(() => undefined);
+  }, [revalidateSession, session]);
+  const swrConfig = useMemo(() => ({ onError: handleDataError }), [handleDataError]);
+
   const { data: datasetIndex, isLoading: datasetsLoading, mutate: refreshDatasets } = useSWR<{ datasets: DatasetSummary[] }>(
     session ? "/api/retailmind/datasets" : null,
     fetchJson,
-    { revalidateOnFocus: true, dedupingInterval: 30000, keepPreviousData: true, shouldRetryOnError: false },
+    { revalidateOnFocus: true, dedupingInterval: 30000, keepPreviousData: true, shouldRetryOnError: false, onError: handleDataError },
   );
   const [datasetOverride, setDatasetOverride] = useState<ActiveDataset | null | undefined>(undefined);
   const storageKey = storageKeyFor(session);
@@ -178,7 +325,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   }>(
     session && defaultDatasetId ? `/api/retailmind/datasets/${encodeURIComponent(defaultDatasetId)}` : null,
     fetchJson,
-    { revalidateOnFocus: false, dedupingInterval: 30000, keepPreviousData: true, shouldRetryOnError: false },
+    { revalidateOnFocus: false, dedupingInterval: 30000, keepPreviousData: true, shouldRetryOnError: false, onError: handleDataError },
   );
 
   const selectDataset = useCallback((next: ActiveDataset | null) => {
@@ -231,17 +378,33 @@ export function AppProviders({ children }: { children: ReactNode }) {
       refreshDatasets,
     };
   }, [datasetIndex?.datasets, datasetsLoading, datasetOverride, refreshDatasets, resetDatasetSelection, savedDataset, selectDataset, sessionError]);
+  const sessionFailure = sessionError as SessionCheckError | undefined;
+  const sessionExpired = Boolean(session) && expiredSession === session;
+  const sessionPhase: SessionPhase = session && !sessionExpired
+    ? "ready"
+    : sessionExpired || sessionFailure?.status === 401
+      ? "unauthenticated"
+      : sessionFailure
+        ? "error"
+        : slowStart || retrying
+          ? "waking"
+          : "validating";
   const sessionValue = useMemo(() => ({
-    session: session ?? null,
-    sessionLoading,
-    sessionError: sessionError as ApiError | undefined,
+    // An expired session must never be handed out as valid: the sign-in page
+    // keys its own redirect off this value and would bounce straight back into
+    // the workspace.
+    session: sessionExpired ? null : session ?? null,
+    sessionPhase,
+    sessionError: sessionFailure,
     retrySession: () => retrySession(),
-  }), [session, sessionLoading, sessionError, retrySession]);
+  }), [session, sessionExpired, sessionPhase, sessionFailure, retrySession]);
 
   return (
     <AnimationPreferenceProvider>
       <SessionContext.Provider value={sessionValue}>
-        <DatasetContext.Provider value={datasetValue}>{children}</DatasetContext.Provider>
+        <DatasetContext.Provider value={datasetValue}>
+          <SWRConfig value={swrConfig}>{children}</SWRConfig>
+        </DatasetContext.Provider>
       </SessionContext.Provider>
     </AnimationPreferenceProvider>
   );

@@ -10,7 +10,7 @@ import math
 
 import pandas as pd
 
-from retailmind.utils import to_numeric_loose
+from retailmind.utils import parse_dates, to_numeric_loose
 
 
 REQUIRED_COLUMNS = {"order_id", "order_date", "category", "product_name", "city", "sales", "profit"}
@@ -24,7 +24,11 @@ def prepare_data(frame: pd.DataFrame) -> pd.DataFrame:
     data = frame.copy()
     data["sales"] = to_numeric_loose(data["sales"]).fillna(0.0)
     data["profit"] = to_numeric_loose(data["profit"]).fillna(0.0)
-    data["order_date"] = pd.to_datetime(data["order_date"], errors="coerce")
+    # Excel workbooks store dates as serial day numbers (for example 45406).
+    # A plain ``pd.to_datetime`` reads those as nanoseconds and returns 1970
+    # dates, so reuse the shared parser that understands both text dates and
+    # Excel serials.
+    data["order_date"] = parse_dates(data["order_date"])
     for column in ("order_id", "category", "product_name", "city", "region", "sales_rep", "payment_method", "customer"):
         if column not in data.columns:
             continue

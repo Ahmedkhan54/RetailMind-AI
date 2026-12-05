@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from retailmind.schema import DatasetSchema
+from retailmind.utils import parse_dates
 
 
 SEGMENTS = (
@@ -103,7 +104,10 @@ def _rfm_frame(frame: pd.DataFrame, columns: dict[str, str | None]) -> tuple[pd.
     revenue, quantity, unit_price = columns["revenue"], columns["quantity"], columns["unit_price"]
     working = pd.DataFrame(index=frame.index)
     working["customer_id"] = frame[customer].astype("string")
-    working["order_date"] = pd.to_datetime(frame[date], format="mixed", errors="coerce")
+    # Serial Excel dates must be parsed here as well; otherwise every last
+    # purchase collapses to 1970 and recency (and therefore every RFM tag) is
+    # wrong for Excel datasets.
+    working["order_date"] = parse_dates(frame[date])
     if revenue:
         working["monetary_value"] = pd.to_numeric(frame[revenue], errors="coerce")
     elif quantity and unit_price:

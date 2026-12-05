@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 import json
+import os
 from typing import Any, Iterable
 from xml.sax.saxutils import escape
 
@@ -102,73 +103,93 @@ def theme_json_bytes(theme_name: str = "RetailMind AI") -> bytes:
     return json.dumps(theme, indent=2).encode("utf-8")
 
 
-def _paragraph(text: str):
-    from reportlab.platypus import Paragraph
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
+_UNICODE_FONT = "RetailMindUnicode"
+_unicode_font_resolved: str | None | bool = False
 
-    styles = getSampleStyleSheet()
-    # Try to register a Unicode-supported font, fall back to Helvetica
+
+def _font_candidates() -> list[str]:
+    """Fonts that contain the rupee sign and common typographic punctuation."""
+    configured = os.getenv("RETAILMIND_PDF_FONT", "").strip()
+    candidates = [configured] if configured else []
+    candidates.extend(
+        [
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/ARIALUNI.TTF",
+            "C:/Windows/Fonts/Nirmala.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/local/share/fonts/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    )
+    return [path for path in candidates if path]
+
+
+def unicode_pdf_font() -> str | None:
+    """Register a Unicode TTF font and return its name, or ``None``.
+
+    ReportLab's built-in Helvetica cannot encode the rupee sign, so ``₹`` is
+    drawn as a black box. The registered name is cached for the process.
+    """
+    global _unicode_font_resolved
+    if _unicode_font_resolved is not False:
+        return _unicode_font_resolved  # type: ignore[return-value]
+    resolved: str | None = None
     try:
-        # Try to find a system Unicode font
-        import platform
-        import subprocess
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
 
-        if platform.system() == "Windows":
-            # Try common Windows Unicode fonts
-            font_paths = [
-                "C:/Windows/Fonts/arialuni.ttf",
-                "C:/Windows/Fonts/ARIALUNI.TTF",
-                "C:/Windows/Fonts/DejaVuSans.ttf",
-            ]
-            font_path = None
-            for path in font_paths:
-                try:
-                    import os
-                    if os.path.exists(path):
-                        font_path = path
-                        break
-                except:
-                    pass
-
-            # If not found, try to locate via font search
-            if not font_path:
-                try:
-                    result = subprocess.run(["where", "/R", "C:\\Windows\\Fonts", "arialuni.ttf"],
-                                          capture_output=True, text=True, timeout=5)
-                    if result.stdout.strip():
-                        font_path = result.stdout.strip().split('\n')[0]
-                except:
-                    pass
-        else:
-            # Linux/Mac - try common locations
-            font_paths = [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-                "/usr/local/share/fonts/DejaVuSans.ttf",
-            ]
-            font_path = None
-            for path in font_paths:
-                try:
-                    import os
-                    if os.path.exists(path):
-                        font_path = path
-                        break
-                except:
-                    pass
-
-        if font_path:
-            pdfmetrics.registerFont(TTFont('UnicodeFont', font_path))
-            styles["BodyText"].fontName = 'UnicodeFont'
-            styles["Title"].fontName = 'UnicodeFont'
-            styles["Heading2"].fontName = 'UnicodeFont'
-            styles["Italic"].fontName = 'UnicodeFont'
+        for path in _font_candidates():
+            if not os.path.exists(path):
+                continue
+            try:
+                if _UNICODE_FONT not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont(_UNICODE_FONT, path))
+                resolved = _UNICODE_FONT
+                break
+            except Exception:
+                continue
     except Exception:
-        # If font registration fails, continue with default Helvetica
-        pass
+        resolved = None
+    _unicode_font_resolved = resolved
+    return resolved
 
-    return Paragraph(escape(str(text)).replace("\n", "<br/>"), styles["BodyText"])
+
+def _plain_pdf_text(value: Any, unicode_ok: bool) -> str:
+    """Return readable text, downgrading glyphs the fallback font cannot draw."""
+    text = str(value)
+    if unicode_ok:
+        return text
+    return (
+        text.replace("₹", "Rs ")
+        .replace("•", "-")
+        .replace("—", "-")
+        .replace("–", "-")
+        .replace("…", "...")
+    )
+
+
+def _pdf_text(value: Any, unicode_ok: bool) -> str:
+    """Escape text for a ReportLab paragraph."""
+    return escape(_plain_pdf_text(value, unicode_ok))
+
+
+def _apply_pdf_font(styles: Any, font: str | None) -> None:
+    """Apply the Unicode font to every paragraph style used by the report."""
+    if not font:
+        return
+    for name in ("Title", "Heading1", "Heading2", "Heading3", "Heading4", "BodyText", "Italic", "Normal"):
+        if name in styles:
+            styles[name].fontName = font
+
+
+def _paragraph(text: str, styles: Any, font: str | None):
+    from reportlab.platypus import Paragraph
+
+    unicode_ok = font is not None
+    return Paragraph(_pdf_text(text, unicode_ok).replace("\n", "<br/>"), styles["BodyText"])
 
 
 def pdf_report(
@@ -196,79 +217,65 @@ def pdf_report(
             mime="text/plain",
         )
 
+    font = unicode_pdf_font()
+    unicode_ok = font is not None
     output = BytesIO()
-    document = SimpleDocTemplate(output, pagesize=A4, title=title, author="RetailMind AI")
+    document = SimpleDocTemplate(
+        output,
+        pagesize=A4,
+        title=title,
+        author="RetailMind AI",
+        leftMargin=36,
+        rightMargin=36,
+        topMargin=36,
+        bottomMargin=36,
+    )
     styles = getSampleStyleSheet()
+    _apply_pdf_font(styles, font)
     story: list[Any] = [
-        Paragraph(escape(title), styles["Title"]),
-        Paragraph(escape(subtitle), styles["Italic"]),
+        Paragraph(_pdf_text(title, unicode_ok), styles["Title"]),
+        Paragraph(_pdf_text(subtitle, unicode_ok), styles["Italic"]),
         Spacer(1, 12),
     ]
     for heading, lines in sections:
-        story.append(Paragraph(escape(heading), styles["Heading2"]))
+        story.append(Paragraph(_pdf_text(heading, unicode_ok), styles["Heading2"]))
+        if not lines:
+            story.append(_paragraph("None recorded.", styles, font))
         for line in lines:
-            story.append(_paragraph(f"• {line}"))
+            story.append(_paragraph(f"• {line}", styles, font))
         story.append(Spacer(1, 8))
     for name, frame in (tables or {}).items():
         if frame is None or frame.empty:
             continue
         story.append(PageBreak())
-        story.append(Paragraph(escape(name), styles["Heading2"]))
+        story.append(Paragraph(_pdf_text(name, unicode_ok), styles["Heading2"]))
         preview = frame.head(40)
-        data = [list(map(str, preview.columns))] + [
-            [str(value) for value in row] for row in preview.itertuples(index=False, name=None)
+        data = [[_plain_pdf_text(column, unicode_ok) for column in preview.columns]] + [
+            [_plain_pdf_text(value, unicode_ok) for value in row]
+            for row in preview.itertuples(index=False, name=None)
         ]
-        table = Table(data, repeatRows=1)
-        table.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#7C5CFF")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                    ("FONTSIZE", (0, 0), (-1, -1), 7),
-                    ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CBD5E1")),
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ]
-            )
-        )
-    # Try to set Unicode font for table cells as well
-    try:
-        from reportlab.pdfbase import pdfmetrics
-        from reportlab.pdfbase.ttfonts import TTFont
-        import platform
-
-        if platform.system() == "Windows":
-            font_paths = ["C:/Windows/Fonts/arialuni.ttf", "C:/Windows/Fonts/ARIALUNI.TTF"]
-            font_path = None
-            for path in font_paths:
-                try:
-                    import os
-                    if os.path.exists(path):
-                        font_path = path
-                        break
-                except:
-                    pass
-        else:
-            font_paths = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
-            font_path = None
-            for path in font_paths:
-                try:
-                    import os
-                    if os.path.exists(path):
-                        font_path = path
-                        break
-                except:
-                    pass
-
-        if font_path:
-            pdfmetrics.registerFont(TTFont('UnicodeFont', font_path))
-            # Note: Table cell fonts would need individual setting via TableStyle
-            # For simplicity, we rely on the paragraph fonts being set correctly
-    except Exception:
-        pass
+        column_width = (A4[0] - 72) / max(1, len(preview.columns))
+        table = Table(data, repeatRows=1, colWidths=[column_width] * max(1, len(preview.columns)))
+        table_style: list[Any] = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#7C5CFF")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), font or "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 7),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CBD5E1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F1F5F9")]),
+        ]
+        if font:
+            table_style.append(("FONTNAME", (0, 1), (-1, -1), font))
+        table.setStyle(TableStyle(table_style))
         story.append(table)
         if len(frame) > len(preview):
-            story.append(Paragraph(f"Showing the first {len(preview):,} of {len(frame):,} rows.", styles["Italic"]))
+            story.append(
+                Paragraph(
+                    _pdf_text(f"Showing the first {len(preview):,} of {len(frame):,} rows.", unicode_ok),
+                    styles["Italic"],
+                )
+            )
     document.build(story)
     return ExportBundle(data=output.getvalue(), filename=f"{title.lower().replace(' ', '_')}.pdf", mime="application/pdf")
 

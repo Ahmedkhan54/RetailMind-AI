@@ -35,7 +35,6 @@ See [`OPENCODE_INDEPENDENT_AUDIT.md`](OPENCODE_INDEPENDENT_AUDIT.md) for the ful
 | Transparent cleaning | Reviewable suggestions; non-destructive by default; opt-in duplicate/empty-row removal | ✅ Verified |
 | Auto dashboards | Up to 6 pages / 36 components on a retail dataset; builder with add/edit/move/delete/undo/redo | ✅ Verified |
 | Deterministic chatbot | Pandas-grounded numeric answers with verification flags | ✅ Verified |
-| Document Q&A (RAG) | Local hash embeddings, extractive fallback, source citations | ✅ Verified |
 | Smart alerts | Revenue/margin/outlier/stock rules, severity/status filters, acknowledge/dismiss, CSV | ✅ Verified (SMTP not live-tested) |
 | Customer segmentation | RFM + log scaling + deterministic K-Means, silhouette selection, rule-based churn flag | ✅ Verified |
 | Predictive stock | Demand, safety stock, reorder point, target cover, suggested order, depletion date | ✅ Verified |
@@ -49,7 +48,7 @@ See [`OPENCODE_INDEPENDENT_AUDIT.md`](OPENCODE_INDEPENDENT_AUDIT.md) for the ful
 
 ## Separate Next.js frontend
 
-The React/Next.js application lives in `frontend/`; the original Streamlit entry point and Python analytics modules remain in place. The additive FastAPI adapter in `api.py` calls the existing parser, analytics, forecasting, inventory, segmentation, assistant, RAG, and export code. Database-backed account/session, user-owned upload metadata, preferences, goals, and saved-report metadata use the existing MySQL services.
+The React/Next.js application lives in `frontend/`; the original Streamlit entry point and Python analytics modules remain in place. The additive FastAPI adapter in `api.py` calls the existing parser, analytics, forecasting, inventory, segmentation, assistant, and export code. Database-backed account/session, user-owned upload metadata, preferences, goals, and saved-report metadata use the existing MySQL services.
 
 ### Run both applications locally
 
@@ -72,7 +71,7 @@ npm run dev
 
 Open `http://localhost:3000`. The Next.js route proxies requests to `http://127.0.0.1:8000` by default. The API reads `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and `MYSQL_DATABASE` from the environment; keep those values out of source control. Before using accounts, apply the existing authentication, upload, and session SQL files (`sql/04_authentication_tables.sql`, `sql/05_persistent_user_uploads.sql`, and `sql/06_owner_admin_and_sessions.sql`) deliberately to the intended database. No migration runs automatically, and the first owner-admin assignment is intentionally not exposed as a public registration/API action.
 
-Uploads use user-scoped metadata and a private filesystem store. Set `RETAIL_UPLOAD_STORAGE_DIR` to a durable, private volume for deployments; do not use ephemeral serverless disk for business files. RAG indexes are held in API-process memory and need to be rebuilt after an API restart. Saved report rows retain configuration/metadata, not exported file copies. The owner/security pages require an assigned owner account. Use `RETAILMIND_API_URL` when the API is hosted separately; `RETAILMIND_API_TOKEN` can add service-to-service bearer protection. Keep the API private behind the same-origin frontend proxy in production. The original Streamlit app remains available as a separate fallback.
+Uploads use user-scoped metadata and a private filesystem store. Set `RETAIL_UPLOAD_STORAGE_DIR` to a durable, private volume for deployments; do not use ephemeral serverless disk for business files. Saved report rows retain configuration/metadata, not exported file copies. The owner/security pages require an assigned owner account. Use `RETAILMIND_API_URL` when the API is hosted separately; `RETAILMIND_API_TOKEN` can add service-to-service bearer protection. Keep the API private behind the same-origin frontend proxy in production. The original Streamlit app remains available as a separate fallback.
 
 ## Quick start (Windows)
 
@@ -157,7 +156,6 @@ retailmind/
     chat.py                        Pandas-verified business chatbot
     assistant.py                   Allowlisted natural-language dashboard actions
     insights.py                    Deterministic factual insights
-    rag.py                         Local embeddings, chunking, cited document Q&A
 ```
 
 ---

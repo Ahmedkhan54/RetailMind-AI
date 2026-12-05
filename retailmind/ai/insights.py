@@ -13,7 +13,7 @@ from typing import Any
 import pandas as pd
 
 from retailmind.schema import DatasetSchema
-from retailmind.utils import format_number, money, safe_divide, safe_percent
+from retailmind.utils import format_number, money, parse_dates, safe_divide, safe_percent
 
 
 @dataclass
@@ -63,7 +63,9 @@ def _trend(frame: pd.DataFrame, schema: DatasetSchema) -> tuple[str, float, floa
     measure = schema.role_column("revenue") or schema.role_column("profit") or schema.role_column("salary")
     if not date_column or not measure:
         return None
-    dates = pd.to_datetime(frame[date_column], format="mixed", errors="coerce")
+    # Serial Excel dates must parse as real days here, otherwise the trend
+    # comparison is built on 1970 timestamps in chat explanations and reports.
+    dates = parse_dates(frame[date_column])
     values = pd.to_numeric(frame[measure], errors="coerce")
     working = pd.DataFrame({"date": dates, "value": values}).dropna()
     if len(working) < 4:

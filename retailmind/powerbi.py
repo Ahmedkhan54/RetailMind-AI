@@ -767,7 +767,7 @@ def build_pbip(
     project_obj.notes = [
         "The generated project uses PBIP + TMDL + PBIR definitions and can be opened in a Power BI Desktop version that supports PBIP.",
         "Direct PBIX generation is not supported here. Open the .pbip in Power BI Desktop and use File > Save As > Power BI file (*.pbix) if required.",
-        "Streamlit-only interactions (chat, RAG, live filters) are not translated into the static report; they remain in the app.",
+        "Streamlit-only interactions (chat, live filters) are not translated into the static report; they remain in the app.",
     ]
     if project_obj.power_bi_path:
         project_obj.notes.append(f"Power BI Desktop detected at {project_obj.power_bi_path}; automatic PBIX conversion is still not a supported workflow.")

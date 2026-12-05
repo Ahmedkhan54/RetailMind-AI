@@ -410,26 +410,6 @@ class ButtonAuditTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertTrue(any("Enter a business question" in message.value for message in app.warning))
 
-    def test_knowledge_documents_index_ask_and_clear(self):
-        app = self._app()
-        app, identity = self._upload(app)
-        document = b"Refund policy: customers may return items within 30 days. Support: help@example.com."
-        app.file_uploader(key="rm_docs_uploader").set_value([("policy.txt", document, "text/plain")]).run()
-        app.button(key=f"rm_index_docs_{identity}").click().run()
-        self.assertFalse(app.exception)
-        self.assertIn("policy.txt", app.session_state["rm_rag_store"].documents)
-
-        app.text_input(key=f"rm_rag_question_{identity}").set_value("How long do customers have to return items?")
-        app.button(key=f"FormSubmitter:rm_rag_form_{identity}-Ask documents").click().run()
-        self.assertFalse(app.exception)
-        self.assertTrue(any("policy.txt" in caption.value for caption in app.caption))
-
-        app.checkbox(key=f"rm_confirm_clear_docs_{identity}").set_value(True).run()
-        app.button(key=f"rm_clear_docs_{identity}").click().run()
-        self.assertFalse(app.exception)
-        self.assertEqual(app.session_state["rm_rag_store"].documents, {})
-        self.assertTrue(any("Cleared the knowledge base" in message.value for message in app.success))
-
     def test_ai_connection_test_explains_local_fallback(self):
         app = self._app()
         app, identity = self._upload(app)

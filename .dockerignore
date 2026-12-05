@@ -4,6 +4,7 @@
 !.env.example
 .streamlit/secrets.toml
 certs/
+*.pem
 var/
 video_frames/
 tmp*

@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/backend-origin.test.mts tests/upload-retry.test.mts tests/next-config-csp.test.mts",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/backend-origin.test.mts tests/upload-retry.test.mts tests/next-config-csp.test.mts tests/session-payload.test.mts tests/session-check.test.mts tests/upstream-policy.test.mts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

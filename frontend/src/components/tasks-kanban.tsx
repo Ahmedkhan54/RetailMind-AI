@@ -250,14 +250,14 @@ export function TasksKanbanPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {/* Filter Pills */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-full text-xs font-medium text-slate-600">
+          <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-full text-xs font-medium text-slate-600">
             <button
               type="button"
               onClick={() => setFilter("all")}
               className={cn(
-                "px-3 py-1 rounded-full transition-colors",
+                "min-h-9 px-3 py-1 rounded-full transition-colors",
                 filter === "all" ? "bg-white text-slate-900 shadow-xs font-semibold" : "hover:text-slate-900"
               )}
             >
@@ -267,7 +267,7 @@ export function TasksKanbanPage() {
               type="button"
               onClick={() => setFilter("my")}
               className={cn(
-                "px-3 py-1 rounded-full transition-colors",
+                "min-h-9 px-3 py-1 rounded-full transition-colors",
                 filter === "my" ? "bg-white text-slate-900 shadow-xs font-semibold" : "hover:text-slate-900"
               )}
             >
@@ -277,7 +277,7 @@ export function TasksKanbanPage() {
               type="button"
               onClick={() => setFilter("high")}
               className={cn(
-                "px-3 py-1 rounded-full transition-colors",
+                "min-h-9 px-3 py-1 rounded-full transition-colors",
                 filter === "high" ? "bg-white text-slate-900 shadow-xs font-semibold" : "hover:text-slate-900"
               )}
             >
@@ -287,7 +287,7 @@ export function TasksKanbanPage() {
               type="button"
               onClick={() => setFilter("week")}
               className={cn(
-                "px-3 py-1 rounded-full transition-colors",
+                "min-h-9 px-3 py-1 rounded-full transition-colors",
                 filter === "week" ? "bg-white text-slate-900 shadow-xs font-semibold" : "hover:text-slate-900"
               )}
             >
@@ -297,7 +297,7 @@ export function TasksKanbanPage() {
 
           <Button
             onClick={() => setShowModal(true)}
-            className="bg-[#0f2b5c] hover:bg-[#153a7a] text-white rounded-full text-xs font-semibold px-4 h-8 flex items-center gap-1.5 shadow-sm"
+            className="bg-[#1e5233] hover:bg-[#17452a] text-white rounded-full text-xs font-semibold px-4 h-9 flex items-center gap-1.5 shadow-sm"
           >
             <Plus className="w-3.5 h-3.5" /> New Task
           </Button>
@@ -347,7 +347,7 @@ export function TasksKanbanPage() {
                       </span>
                     </div>
 
-                    <h4 className="text-xs font-bold text-slate-800 leading-snug group-hover:text-blue-600 transition-colors">
+                    <h4 className="text-xs font-bold text-slate-800 leading-snug group-hover:text-[#1e5233] transition-colors">
                       {task.title}
                     </h4>
 
@@ -382,7 +382,8 @@ export function TasksKanbanPage() {
             <button
               type="button"
               onClick={() => setShowModal(false)}
-              className="absolute top-4 right-4 text-slate-400 hover:text-slate-600"
+              className="absolute top-2 right-2 grid h-10 w-10 place-items-center rounded-lg text-slate-400 hover:text-slate-600"
+              aria-label="Close new task form"
             >
               <X className="w-4 h-4" />
             </button>
@@ -399,17 +400,17 @@ export function TasksKanbanPage() {
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="e.g. Ship invoices v2"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-slate-700 font-semibold mb-1">Tag</label>
                   <select
                     value={newTag}
                     onChange={(e) => setNewTag(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   >
                     <option>Frontend</option>
                     <option>Backend</option>
@@ -425,7 +426,7 @@ export function TasksKanbanPage() {
                   <select
                     value={newPriority}
                     onChange={(e) => setNewPriority(e.target.value as "High" | "Medium" | "Low")}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   >
                     <option>High</option>
                     <option>Medium</option>
@@ -434,14 +435,14 @@ export function TasksKanbanPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-slate-700 font-semibold mb-1">Assignee</label>
                   <input
                     type="text"
                     value={newAssignee}
                     onChange={(e) => setNewAssignee(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   />
                 </div>
 
@@ -451,7 +452,7 @@ export function TasksKanbanPage() {
                     type="text"
                     value={newDueDate}
                     onChange={(e) => setNewDueDate(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs focus:outline-hidden focus:ring-2 focus:ring-[#1e5233]"
                   />
                 </div>
               </div>
@@ -467,7 +468,7 @@ export function TasksKanbanPage() {
                 </Button>
                 <Button
                   type="submit"
-                  className="bg-[#0f2b5c] hover:bg-[#153a7a] text-white rounded-xl text-xs font-semibold px-4"
+                  className="bg-[#1e5233] hover:bg-[#17452a] text-white rounded-xl text-xs font-semibold px-4"
                 >
                   Create task
                 </Button>
